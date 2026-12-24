@@ -107,8 +107,8 @@ void app_main(void) {
     init_pixart_extended();
     ESP_LOGI(TAG, "Ready! Point an IR LED, Wii Sensor Bar, or TV remote at the lens.");
 
-        uint8_t reg_addr = 0x36; // Must send 0x36 to trigger frame readout
-    uint8_t data[17] = {0};  // Byte 0 is 0x00 header; bytes 1..16 are the 4 IR dots
+    uint8_t reg_addr = 0x36;
+    uint8_t data[13] = {0};  // Byte 0 is 0x00 header; bytes 1..12 are 4 dots × 3 bytes
 
     while (1) {
         if (i2c_master_transmit(dev_handle, &reg_addr, 1, 100) == ESP_OK &&
@@ -116,13 +116,12 @@ void app_main(void) {
 
             int x[4], y[4], s[4];
             for (int i = 0; i < 4; i++) {
-                int offset = (i * 4) + 1; // Skip data[0] header byte!
+                int offset = (i * 3) + 1; // 3 bytes per dot, skipping data[0]!
                 x[i] = data[offset] | ((data[offset + 2] & 0x30) << 4);
                 y[i] = data[offset + 1] | ((data[offset + 2] & 0xC0) << 2);
-                s[i] = data[offset + 2] & 0x0F;
+                s[i] = (x[i] < 1023 && y[i] < 768) ? 4 : 15; // Fixed display radius (3-byte mode has no size byte)
             }
 
-            // Print CSV line for PC visualizer (~60 FPS)
             printf("IR,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
                    x[0], y[0], s[0],
                    x[1], y[1], s[1],
@@ -132,5 +131,4 @@ void app_main(void) {
 
         vTaskDelay(pdMS_TO_TICKS(16)); // ~60 FPS
     }
-
 }

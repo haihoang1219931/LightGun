@@ -38,6 +38,7 @@ while True:
     while ser.in_waiting:
         try:
             line = ser.readline().decode("utf-8", errors="ignore").strip()
+            print(line)  # Optional: print raw serial data for debugging
             if line.startswith("IR,"):
                 parts = list(map(int, line.split(",")[1:]))
                 if len(parts) == 12:
