@@ -2,7 +2,7 @@ import serial
 import pygame
 import sys
 
-COM_PORT = "COM7"  # Change to your ESP32-S3 COM port
+COM_PORT = "COM10"  # Change to your ESP32-S3 COM port
 BAUD_RATE = 115200
 
 # PixArt native sensor resolution
