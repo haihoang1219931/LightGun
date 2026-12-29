@@ -12,7 +12,7 @@
 #include "esp_timer.h"
 #include "esp_log.h"
 
-// NimBLE Stack for Wireless BLE HID Mouse
+// NimBLE Stack for Wireless BLE Composite HID (Mouse + Keyboard)
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
@@ -21,27 +21,24 @@
 #include "services/gatt/ble_svc_gatt.h"
 #include "services/dis/ble_svc_dis.h"
 
-static const char *TAG = "LIGHTGUN_C3";
+static const char *TAG = "IR_GUN_C3";
 
-// --- ESP32-C3 SuperMini 13-GPIO Pinout (Camera RST tied to 3V3) ---
-#define SDA_PIN GPIO_NUM_4 // + 6.78k pull-up to 3V3
-#define SCL_PIN GPIO_NUM_5 // + 6.78k pull-up to 3V3
-#define CLK_PIN GPIO_NUM_6 // 20 MHz clock output
+// --- IR Camera Pins (RST tied to 3V3) ---
+#define SDA_PIN GPIO_NUM_2 // + 6.78k pull-up to 3V3
+#define SCL_PIN GPIO_NUM_3 // + 6.78k pull-up to 3V3
+#define CLK_PIN GPIO_NUM_4 // 20 MHz clock output
 
-#define BTN_FIRE_PIN GPIO_NUM_9 // Active-low to GND
-#define BTN_A_PIN GPIO_NUM_1    // Active-low to GND
-#define BTN_B_PIN GPIO_NUM_2    // Active-low to GND
-#define BTN_X_PIN GPIO_NUM_8    // Active-low to GND
-#define BTN_Y_PIN GPIO_NUM_7    // Active-low to GND
+// --- 7 Controller Buttons (Active-Low to GND; GPIO 9 & 21 Unused) ---
+#define BTN_FIRE_PIN GPIO_NUM_0    // Fire (Left Mouse Click)
+#define BTN_RELOAD_PIN GPIO_NUM_1  // Reload (Right Mouse Click)
+#define BTN_UP_PIN GPIO_NUM_5      // D-Pad Up (Calib: Top-Left)
+#define BTN_RIGHT_PIN GPIO_NUM_6   // D-Pad Right (Calib: Top-Right)
+#define BTN_DOWN_PIN GPIO_NUM_7    // D-Pad Down (Calib: Bottom-Right)
+#define BTN_BACK_PIN GPIO_NUM_10   // Back / Esc (Calib: Bottom-Left)
+#define BTN_ACCEPT_PIN GPIO_NUM_20 // Accept / Enter
 
-// Complementary Mode LED pin: HIGH = Play LED ON, LOW = Calib LED ON
-    #define LED_MODE_PIN GPIO_NUM_3
-
-// 4 Corner Target LEDs (Active-High)
-#define LED_TL_PIN GPIO_NUM_0  // Top-Left
-#define LED_TR_PIN GPIO_NUM_10 // Top-Right
-#define LED_BR_PIN GPIO_NUM_20 // Bottom-Right
-#define LED_BL_PIN GPIO_NUM_21 // Bottom-Left
+// --- Single Complementary Mode LED Pin ---
+#define LED_MODE_PIN GPIO_NUM_8 // HIGH = Play LED ON, LOW = Calib LED ON
 
 #define I2C_PORT I2C_NUM_0
 #define I2C_FREQ_HZ 100000
@@ -67,109 +64,85 @@ static CalibMatrix_t calib_data = {
     .h = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
     .magic = 0};
 
-// --- BLE HID Absolute Mouse Service & Report Descriptor ---
+// --- Composite BLE HID Report Map: Report ID 1 = Abs Mouse, Report ID 2 = Keyboard ---
 static uint16_t hid_conn_handle = BLE_HS_CONN_HANDLE_NONE;
-static uint16_t hid_report_val_handle;
-static bool hid_notify_enabled = false;
+static uint16_t hid_mouse_handle;
+static uint16_t hid_kbd_handle;
+static bool hid_mouse_notify = false;
+static bool hid_kbd_notify = false;
 static uint8_t own_addr_type;
 
 static const uint8_t hid_report_map[] = {
-    0x05, 0x01,       // Usage Page (Generic Desktop)
-    0x09, 0x02,       // Usage (Mouse)
-    0xA1, 0x01,       // Collection (Application)
-    0x85, 0x01,       //   Report ID (1)
-    0x09, 0x01,       //   Usage (Pointer)
-    0xA1, 0x00,       //   Collection (Physical)
-    0x05, 0x09,       //     Usage Page (Buttons)
-    0x19, 0x01,       //     Usage Minimum (1)
-    0x29, 0x03,       //     Usage Maximum (3)
-    0x15, 0x00,       //     Logical Minimum (0)
-    0x25, 0x01,       //     Logical Maximum (1)
-    0x95, 0x03,       //     Report Count (3)
-    0x75, 0x01,       //     Report Size (1)
-    0x81, 0x02,       //     Input (Data, Variable, Absolute)
-    0x95, 0x01,       //     Report Count (1)
-    0x75, 0x05,       //     Report Size (5)
-    0x81, 0x03,       //     Input (Constant)
-    0x05, 0x01,       //     Usage Page (Generic Desktop)
-    0x09, 0x30,       //     Usage (X)
-    0x09, 0x31,       //     Usage (Y)
-    0x15, 0x00,       //     Logical Minimum (0)
-    0x26, 0xFF, 0x7F, //     Logical Maximum (32767)
-    0x75, 0x10,       //     Report Size (16)
-    0x95, 0x02,       //     Report Count (2)
-    0x81, 0x02,       //     Input (Data, Variable, Absolute)
-    0xC0,             //   End Collection
-    0xC0              // End Collection
-};
+    // Report ID 1: Absolute Mouse (Buttons + X, Y 0..32767)
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,
+    0x85, 0x01, 0x09, 0x01, 0xA1, 0x00,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x03,
+    0x15, 0x00, 0x25, 0x01, 0x95, 0x03,
+    0x75, 0x01, 0x81, 0x02, 0x95, 0x01,
+    0x75, 0x05, 0x81, 0x03, 0x05, 0x01,
+    0x09, 0x30, 0x09, 0x31, 0x15, 0x00,
+    0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02,
+    0x81, 0x02, 0xC0, 0xC0,
 
-static const uint8_t hid_info_val[] = {0x11, 0x01, 0x00, 0x03}; // HID v1.11, Normally Connectable
-static const uint8_t hid_report_ref[] = {0x01, 0x01};           // Report ID 1, Input Report
-static uint8_t hid_protocol_mode = 1;                           // Report Protocol
+    // Report ID 2: Standard 6-Key Keyboard (Arrows, Enter, Escape)
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01,
+    0x85, 0x02, 0x05, 0x07, 0x19, 0xE0,
+    0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+    0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
+    0x95, 0x06, 0x75, 0x08, 0x15, 0x00,
+    0x25, 0x65, 0x05, 0x07, 0x19, 0x00,
+    0x29, 0x65, 0x81, 0x00, 0xC0};
+
+static const uint8_t hid_info_val[] = {0x11, 0x01, 0x00, 0x03};
+static const uint8_t hid_ref_mouse[] = {0x01, 0x01};
+static const uint8_t hid_ref_kbd[] = {0x02, 0x01};
+static uint8_t hid_protocol_mode = 1;
 
 static int hid_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
     uint16_t uuid16 = ble_uuid_u16(ctxt->chr->uuid);
     switch (uuid16)
     {
-    case 0x2A4A: // HID Information
+    case 0x2A4A:
         return os_mbuf_append(ctxt->om, hid_info_val, sizeof(hid_info_val)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
-    case 0x2A4B: // Report Map
+    case 0x2A4B:
         return os_mbuf_append(ctxt->om, hid_report_map, sizeof(hid_report_map)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
-    case 0x2A4E: // Protocol Mode
+    case 0x2A4E:
         if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR)
-        {
             return os_mbuf_append(ctxt->om, &hid_protocol_mode, 1) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
-        }
-        return 0;
-    case 0x2A4D: // Report
-    case 0x2A4C: // Control Point
         return 0;
     default:
-        return BLE_ATT_ERR_UNLIKELY;
+        return 0;
     }
 }
 
-static int hid_dsc_access_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
+static int hid_dsc_mouse_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
-    return os_mbuf_append(ctxt->om, hid_report_ref, sizeof(hid_report_ref)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    return os_mbuf_append(ctxt->om, hid_ref_mouse, sizeof(hid_ref_mouse)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
+static int hid_dsc_kbd_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    return os_mbuf_append(ctxt->om, hid_ref_kbd, sizeof(hid_ref_kbd)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
 static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
     {.type = BLE_GATT_SVC_TYPE_PRIMARY,
-     .uuid = BLE_UUID16_DECLARE(0x1812), // Human Interface Device Service
+     .uuid = BLE_UUID16_DECLARE(0x1812),
      .characteristics = (struct ble_gatt_chr_def[]){
-         {
-             .uuid = BLE_UUID16_DECLARE(0x2A4A), // HID Info
-             .access_cb = hid_chr_access_cb,
-             .flags = BLE_GATT_CHR_F_READ,
-         },
-         {
-             .uuid = BLE_UUID16_DECLARE(0x2A4B), // Report Map
-             .access_cb = hid_chr_access_cb,
-             .flags = BLE_GATT_CHR_F_READ,
-         },
-         {
-             .uuid = BLE_UUID16_DECLARE(0x2A4E), // Protocol Mode
-             .access_cb = hid_chr_access_cb,
-             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP,
-         },
-         {
-             .uuid = BLE_UUID16_DECLARE(0x2A4C), // HID Control Point
-             .access_cb = hid_chr_access_cb,
-             .flags = BLE_GATT_CHR_F_WRITE_NO_RSP,
-         },
-         {.uuid = BLE_UUID16_DECLARE(0x2A4D), // Input Report
+         {.uuid = BLE_UUID16_DECLARE(0x2A4A), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ},
+         {.uuid = BLE_UUID16_DECLARE(0x2A4B), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ},
+         {.uuid = BLE_UUID16_DECLARE(0x2A4E), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP},
+         {.uuid = BLE_UUID16_DECLARE(0x2A4C), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_WRITE_NO_RSP},
+         {.uuid = BLE_UUID16_DECLARE(0x2A4D),
           .access_cb = hid_chr_access_cb,
-          .val_handle = &hid_report_val_handle,
+          .val_handle = &hid_mouse_handle,
           .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_READ_ENC,
           .descriptors = (struct ble_gatt_dsc_def[]){
-              {
-                  .uuid = BLE_UUID16_DECLARE(0x2908), // Report Reference
-                  .att_flags = BLE_ATT_F_READ,
-                  .access_cb = hid_dsc_access_cb,
-              },
+              {.uuid = BLE_UUID16_DECLARE(0x2908), .att_flags = BLE_ATT_F_READ, .access_cb = hid_dsc_mouse_cb},
               {0}}},
+         {.uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = hid_chr_access_cb, .val_handle = &hid_kbd_handle, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_READ_ENC, .descriptors = (struct ble_gatt_dsc_def[]){{.uuid = BLE_UUID16_DECLARE(0x2908), .att_flags = BLE_ATT_F_READ, .access_cb = hid_dsc_kbd_cb}, {0}}},
          {0}}},
     {0}};
 
@@ -182,14 +155,22 @@ typedef struct __attribute__((packed))
 
 static void send_ble_mouse(uint8_t buttons, uint16_t x, uint16_t y)
 {
-    if (hid_conn_handle == BLE_HS_CONN_HANDLE_NONE || !hid_notify_enabled)
+    if (hid_conn_handle == BLE_HS_CONN_HANDLE_NONE || !hid_mouse_notify)
         return;
     ble_abs_mouse_report_t rep = {.buttons = buttons, .x = x, .y = y};
     struct os_mbuf *om = ble_hs_mbuf_from_flat(&rep, sizeof(rep));
     if (om)
-    {
-        ble_gatts_notify_custom(hid_conn_handle, hid_report_val_handle, om);
-    }
+        ble_gatts_notify_custom(hid_conn_handle, hid_mouse_handle, om);
+}
+
+static void send_ble_keyboard(const uint8_t keys[6])
+{
+    if (hid_conn_handle == BLE_HS_CONN_HANDLE_NONE || !hid_kbd_notify)
+        return;
+    uint8_t rep[8] = {0, 0, keys[0], keys[1], keys[2], keys[3], keys[4], keys[5]};
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(rep, sizeof(rep));
+    if (om)
+        ble_gatts_notify_custom(hid_conn_handle, hid_kbd_handle, om);
 }
 
 static void ble_app_advertise(void);
@@ -211,16 +192,15 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
         return 0;
     case BLE_GAP_EVENT_DISCONNECT:
         hid_conn_handle = BLE_HS_CONN_HANDLE_NONE;
-        hid_notify_enabled = false;
+        hid_mouse_notify = false;
+        hid_kbd_notify = false;
         ble_app_advertise();
         return 0;
     case BLE_GAP_EVENT_SUBSCRIBE:
-        if (event->subscribe.attr_handle == hid_report_val_handle)
-        {
-            hid_notify_enabled = event->subscribe.cur_notify;
-        }
-        return 0;
-    case BLE_GAP_EVENT_ENC_CHANGE:
+        if (event->subscribe.attr_handle == hid_mouse_handle)
+            hid_mouse_notify = event->subscribe.cur_notify;
+        if (event->subscribe.attr_handle == hid_kbd_handle)
+            hid_kbd_notify = event->subscribe.cur_notify;
         return 0;
     default:
         return 0;
@@ -231,7 +211,7 @@ static void ble_app_advertise(void)
 {
     struct ble_hs_adv_fields fields = {0};
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    fields.appearance = 0x03C2; // HID Mouse Appearance
+    fields.appearance = 0x03C2;
     fields.appearance_is_present = 1;
     fields.uuids16 = (ble_uuid16_t[]){BLE_UUID16_INIT(0x1812)};
     fields.num_uuids16 = 1;
@@ -265,7 +245,7 @@ static void nimble_host_task(void *param)
 static void save_calib_nvs(void)
 {
     nvs_handle_t handle;
-    if (nvs_open("lightgun", NVS_READWRITE, &handle) == ESP_OK)
+    if (nvs_open("ir_gun", NVS_READWRITE, &handle) == ESP_OK)
     {
         calib_data.magic = CALIB_MAGIC;
         nvs_set_blob(handle, "homography", &calib_data, sizeof(CalibMatrix_t));
@@ -278,7 +258,7 @@ static void save_calib_nvs(void)
 static bool load_calib_nvs(void)
 {
     nvs_handle_t handle;
-    if (nvs_open("lightgun", NVS_READONLY, &handle) != ESP_OK)
+    if (nvs_open("ir_gun", NVS_READONLY, &handle) != ESP_OK)
         return false;
     size_t sz = sizeof(CalibMatrix_t);
     esp_err_t err = nvs_get_blob(handle, "homography", &calib_data, &sz);
@@ -392,11 +372,11 @@ static bool sort_and_recover_corners(Point2D raw[4], Point2D ordered[4])
     {
         int slot = 0;
         if (valid_pts[i].x >= cx && valid_pts[i].y < cy)
-            slot = 1; // TR
+            slot = 1;
         if (valid_pts[i].x >= cx && valid_pts[i].y >= cy)
-            slot = 2; // BR
+            slot = 2;
         if (valid_pts[i].x < cx && valid_pts[i].y >= cy)
-            slot = 3; // BL
+            slot = 3;
         ordered[slot] = valid_pts[i];
     }
     int missing = -1, count = 0;
@@ -432,41 +412,56 @@ static bool sort_and_recover_corners(Point2D raw[4], Point2D ordered[4])
     ordered[missing].valid = true;
     return true;
 }
-// --- GPIO & Camera Init ---
+// Non-blocking 20 ms software debouncer
+typedef struct {
+    gpio_num_t pin;
+    bool stable_state;
+    bool last_raw;
+    int64_t last_change_ms;
+} DebounceBtn_t;
+
+static bool read_debounced(DebounceBtn_t *btn, int64_t now_ms) {
+    bool raw = (gpio_get_level(btn->pin) == 0);
+    if (raw != btn->last_raw) {
+        btn->last_raw = raw;
+        btn->last_change_ms = now_ms;
+    } else if ((now_ms - btn->last_change_ms) >= 20) {
+        btn->stable_state = raw;
+    }
+    return btn->stable_state;
+}
+
+// Blink ONLY the Calib LED (Hi-Z input keeps Play LED completely off)
+static void blink_calib_led(int count) {
+    for (int i = 0; i < count; i++) {
+        gpio_set_direction(LED_MODE_PIN, GPIO_MODE_INPUT);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        gpio_set_direction(LED_MODE_PIN, GPIO_MODE_OUTPUT);
+        gpio_set_level(LED_MODE_PIN, 0);
+        if (i < count - 1) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+    }
+}
+// --- Hardware Init ---
 static void init_gpio_ui(void)
 {
-    // 5 Buttons with internal pull-ups
+    gpio_reset_pin(BTN_ACCEPT_PIN); // GPIO 20
+    gpio_reset_pin(LED_MODE_PIN);   // GPIO 8
     gpio_config_t btn_conf = {
-        .pin_bit_mask = (1ULL << BTN_FIRE_PIN) | (1ULL << BTN_A_PIN) |
-                        (1ULL << BTN_B_PIN) | (1ULL << BTN_X_PIN) | (1ULL << BTN_Y_PIN),
+        .pin_bit_mask = (1ULL << BTN_FIRE_PIN) | (1ULL << BTN_RELOAD_PIN) |
+                        (1ULL << BTN_UP_PIN) | (1ULL << BTN_RIGHT_PIN) |
+                        (1ULL << BTN_DOWN_PIN) | (1ULL << BTN_BACK_PIN) |
+                        (1ULL << BTN_ACCEPT_PIN),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
     };
     ESP_ERROR_CHECK(gpio_config(&btn_conf));
-    // Reset GPIO 9, 20, 21 from UART/JTAG functions to standard GPIO outputs
-    gpio_reset_pin(LED_MODE_PIN);
-    gpio_reset_pin(LED_TL_PIN);
-    gpio_reset_pin(LED_TR_PIN);
-    gpio_reset_pin(LED_BR_PIN);
-    gpio_reset_pin(LED_BL_PIN);
     gpio_config_t led_conf = {
-        .pin_bit_mask = (1ULL << LED_MODE_PIN) | (1ULL << LED_TL_PIN) |
-                        (1ULL << LED_TR_PIN) | (1ULL << LED_BR_PIN) | (1ULL << LED_BL_PIN),
+        .pin_bit_mask = (1ULL << LED_MODE_PIN),
         .mode = GPIO_MODE_OUTPUT,
     };
     ESP_ERROR_CHECK(gpio_config(&led_conf));
-}
-// Single-GPIO complementary LED control: HIGH = Play LED ON, LOW = Calib LED ON
-static void set_mode_led(bool is_calib)
-{
-    gpio_set_level(LED_MODE_PIN, is_calib ? 0 : 1);
-}
-static void set_target_leds(bool tl, bool tr, bool br, bool bl)
-{
-    gpio_set_level(LED_TL_PIN, tl ? 1 : 0);
-    gpio_set_level(LED_TR_PIN, tr ? 1 : 0);
-    gpio_set_level(LED_BR_PIN, br ? 1 : 0);
-    gpio_set_level(LED_BL_PIN, bl ? 1 : 0);
 }
 static void start_camera_clock(void)
 {
@@ -491,11 +486,10 @@ void app_main(void)
         ESP_ERROR_CHECK(nvs_flash_erase());
         ESP_ERROR_CHECK(nvs_flash_init());
     }
-    bool has_saved_calib = load_calib_nvs();
+    load_calib_nvs();
     init_gpio_ui();
-    set_mode_led(false); // Start in Play Mode (GPIO 8 = HIGH -> Play LED ON)
-    set_target_leds(has_saved_calib, has_saved_calib, has_saved_calib, has_saved_calib);
-    // Initialize NimBLE Wireless HID Mouse
+    gpio_set_level(LED_MODE_PIN, 1); // Start in Play Mode (Play LED ON)
+    // Initialize NimBLE Wireless Composite HID
     ESP_ERROR_CHECK(nimble_port_init());
     ble_hs_cfg.sync_cb = ble_on_sync;
     ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_NO_IO;
@@ -511,7 +505,7 @@ void app_main(void)
     ble_gatts_add_svcs(gatt_svr_svcs);
     ble_svc_gap_device_name_set("ESP32-C3 LightGun");
     nimble_port_freertos_init(nimble_host_task);
-    // Start 20 MHz clock & I2C for PixArt Camera (RST tied to 3V3)
+    // Initialize PixArt IR Camera on GPIO 2, 3, 4 (RST tied to 3V3)
     start_camera_clock();
     vTaskDelay(pdMS_TO_TICKS(20));
     i2c_master_bus_config_t bus_config = {
@@ -529,17 +523,17 @@ void app_main(void)
         .scl_speed_hz = I2C_FREQ_HZ,
     };
     ESP_ERROR_CHECK(i2c_master_bus_add_device(bus_handle, &dev_config, &dev_handle));
+    // Official PixArt initialization (Level 3 sensitivity, Extended Mode)
     write_reg(0x30, 0x01);
     write_reg(0x30, 0x08);
     write_reg(0x06, 0x90); // Sensitivity block 1
     write_reg(0x08, 0xC0); // Sensitivity block 2
     write_reg(0x1A, 0x40); // Sensitivity block 3
-    write_reg(0x33, 0x03);
+    write_reg(0x33, 0x03); // Extended Mode (4 bytes per dot = 16 bytes total)
     write_reg(0x30, 0x08);
     vTaskDelay(pdMS_TO_TICKS(100));
     const Point2D canonical_quad[4] = {{0.0f, 0.0f, true}, {1.0f, 0.0f, true}, {1.0f, 1.0f, true}, {0.0f, 1.0f, true}};
     const Point2D screen_corners[4] = {{0.0f, 0.0f, true}, {1.0f, 0.0f, true}, {1.0f, 1.0f, true}, {0.0f, 1.0f, true}};
-
     uint8_t reg_addr = 0x36;
     uint8_t data[13] = {0};
     bool is_calib_mode = false;
@@ -548,19 +542,31 @@ void app_main(void)
     int shot_counts[4] = {0, 0, 0, 0};
     float shot_sum_x[4] = {0}, shot_sum_y[4] = {0};
     bool prev_fire = false;
+    uint8_t prev_keys[6] = {0};
     float smooth_x = 16384.0f, smooth_y = 16384.0f;
     float raw_aim_x = 0.5f, raw_aim_y = 0.5f;
     bool ir_tracking_valid = false;
-    while (1)
-    {
+    // Declare debouncers right before while(1)
+    DebounceBtn_t db_fire   = { .pin = BTN_FIRE_PIN };
+    DebounceBtn_t db_reload = { .pin = BTN_RELOAD_PIN };
+    DebounceBtn_t db_up     = { .pin = BTN_UP_PIN };
+    DebounceBtn_t db_right  = { .pin = BTN_RIGHT_PIN };
+    DebounceBtn_t db_down   = { .pin = BTN_DOWN_PIN };
+    DebounceBtn_t db_back   = { .pin = BTN_BACK_PIN };
+    DebounceBtn_t db_accept = { .pin = BTN_ACCEPT_PIN };
+
+    while (1) {
         int64_t now_ms = esp_timer_get_time() / 1000;
-        bool fire = (gpio_get_level(BTN_FIRE_PIN) == 0);
-        bool btnA = (gpio_get_level(BTN_A_PIN) == 0);
-        bool btnB = (gpio_get_level(BTN_B_PIN) == 0);
-        bool btnX = (gpio_get_level(BTN_X_PIN) == 0);
-        bool btnY = (gpio_get_level(BTN_Y_PIN) == 0);
-        // 1. 3-Second Hold on (A + B + Fire) toggles Play <-> Calib Mode
-        if (btnA && btnB && fire)
+
+        bool fire   = read_debounced(&db_fire,   now_ms);
+        bool reload = read_debounced(&db_reload, now_ms);
+        bool up     = read_debounced(&db_up,     now_ms);
+        bool right  = read_debounced(&db_right,  now_ms);
+        bool down   = read_debounced(&db_down,   now_ms);
+        bool back   = read_debounced(&db_back,   now_ms);
+        bool accept = read_debounced(&db_accept, now_ms);
+        // 1. 3-Second Hold on (Reload + Accept + Fire) toggles Play <-> Calib Mode
+        if (reload && accept && fire)
         {
             if (combo_hold_start_ms == 0)
             {
@@ -575,8 +581,7 @@ void app_main(void)
                     memset(shot_counts, 0, sizeof(shot_counts));
                     memset(shot_sum_x, 0, sizeof(shot_sum_x));
                     memset(shot_sum_y, 0, sizeof(shot_sum_y));
-                    set_mode_led(true); // GPIO 8 = LOW -> Calib LED ON
-                    set_target_leds(false, false, false, false);
+                    gpio_set_level(LED_MODE_PIN, 0); // Calib LED ON
                     ESP_LOGI(TAG, "Entered CALIB MODE");
                 }
                 else
@@ -597,7 +602,7 @@ void app_main(void)
                         }
                     }
                     is_calib_mode = false;
-                    set_mode_led(false); // GPIO 8 = HIGH -> Play LED ON
+                    gpio_set_level(LED_MODE_PIN, 1); // Play LED ON
                     ESP_LOGI(TAG, "Returned to PLAY MODE");
                 }
             }
@@ -612,16 +617,12 @@ void app_main(void)
         if (i2c_master_transmit(dev_handle, &reg_addr, 1, 50) == ESP_OK &&
             i2c_master_receive(dev_handle, data, sizeof(data), 50) == ESP_OK)
         {
-            Point2D raw[4], ordered[4];
             int x[4], y[4], s[4];
             for (int i = 0; i < 4; i++) {
                 int offset = (i * 3) + 1; // 3 bytes per dot, skipping data[0]!
-                x[i] = data[offset] | ((data[offset + 2] & 0x30) << 4);
-                y[i] = data[offset + 1] | ((data[offset + 2] & 0xC0) << 2);
+                x[i] = 1023 - (data[offset] | ((data[offset + 2] & 0x30) << 4));
+                y[i] = (data[offset + 1] | ((data[offset + 2] & 0xC0) << 2));
                 s[i] = (x[i] < 1023 && y[i] < 768) ? 4 : 15; // Fixed display radius (3-byte mode has no size byte)
-                raw[i].valid = (s[i] < 15);
-                raw[i].x = 1.0f - ((float)x[i] / 1023.0f);
-                raw[i].y = (float)y[i] / 767.0f;
             }
 
             printf("IR,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
@@ -629,48 +630,53 @@ void app_main(void)
                    x[1], y[1], s[1],
                    x[2], y[2], s[2],
                    x[3], y[3], s[3]);
+            Point2D raw[4], ordered[4];
+            for (int i = 0; i < 4; i++)
+            {
+                int offset = (i * 3) + 1;
+                int x = 1023 - (data[offset] | ((data[offset + 2] & 0x30) << 4));
+                int y = (data[offset + 1] | ((data[offset + 2] & 0xC0) << 2));
+                raw[i].valid = (x < 1023 && y < 768);
+                raw[i].x = (float)x;
+                raw[i].y = (float)y;
+            }
             if (sort_and_recover_corners(raw, ordered))
             {
                 float h_frame[8];
                 if (solve_homography(ordered, canonical_quad, h_frame))
                 {
-                    apply_homography(h_frame, 0.5f, 0.5f, &raw_aim_x, &raw_aim_y);
+                    apply_homography(h_frame, 512.0f, 384.0f, &raw_aim_x, &raw_aim_y);
                     ir_tracking_valid = true;
                 }
             }
         }
-        // 3. Mode Execution
-        if (is_calib_mode)
-        {
+        // 3. Calib Mode Shot Capture
+        if (is_calib_mode) {
             bool fire_edge = (fire && !prev_fire);
-            if (fire_edge && !(btnA && btnB) && ir_tracking_valid)
-            {
+            if (fire_edge && !(reload && accept)) {
                 int corner = -1;
-                if (btnA && !btnB && !btnX && !btnY)
-                    corner = 0; // A+Fire -> Top-Left
-                if (btnB && !btnA && !btnX && !btnY)
-                    corner = 1; // B+Fire -> Top-Right
-                if (btnX && !btnA && !btnB && !btnY)
-                    corner = 2; // X+Fire -> Bottom-Right
-                if (btnY && !btnA && !btnB && !btnX)
-                    corner = 3; // Y+Fire -> Bottom-Left
-                if (corner != -1 && shot_counts[corner] < 3)
-                {
-                    shot_sum_x[corner] += raw_aim_x;
-                    shot_sum_y[corner] += raw_aim_y;
-                    shot_counts[corner]++;
-                    ESP_LOGI(TAG, "Corner %d shot %d/3 recorded", corner, shot_counts[corner]);
-                    // Brief blink on Calib LED for shot confirmation
-                    gpio_set_level(LED_MODE_PIN, 1);
-                    vTaskDelay(pdMS_TO_TICKS(40));
-                    gpio_set_level(LED_MODE_PIN, 0);
-                    set_target_leds(shot_counts[0] >= 3, shot_counts[1] >= 3,
-                                    shot_counts[2] >= 3, shot_counts[3] >= 3);
+                if (up    && !right && !down && !back) corner = 0; // Up + Fire    -> Top-Left
+                if (right && !up    && !down && !back) corner = 1; // Right + Fire -> Top-Right
+                if (down  && !up    && !right && !back) corner = 2; // Down + Fire  -> Bottom-Right
+                if (back  && !up    && !right && !down) corner = 3; // Back + Fire  -> Bottom-Left
+
+                if (corner != -1) {
+                    if (!ir_tracking_valid) {
+                        ESP_LOGW(TAG, "Shot ignored: fewer than 3 IR LEDs visible!");
+                    } else if (shot_counts[corner] < 3) {
+                        shot_sum_x[corner] += raw_aim_x;
+                        shot_sum_y[corner] += raw_aim_y;
+                        shot_counts[corner]++;
+                        ESP_LOGI(TAG, "Corner %d shot %d/3 recorded: (%.4f, %.4f)",
+                                 corner, shot_counts[corner], raw_aim_x, raw_aim_y);
+                        blink_calib_led((shot_counts[corner] == 3) ? 3 : 1);
+                    }
                 }
             }
         }
         else
         {
+            // PLAY MODE: Send Absolute Mouse + Keyboard Keys over BLE
             if (ir_tracking_valid)
             {
                 float sx = raw_aim_x, sy = raw_aim_y;
@@ -689,8 +695,27 @@ void app_main(void)
                 smooth_x = smooth_x * 0.65f + (sx * 32767.0f) * 0.35f;
                 smooth_y = smooth_y * 0.65f + (sy * 32767.0f) * 0.35f;
             }
-            uint8_t mouse_btns = (fire ? 0x01 : 0x00) | (btnA ? 0x02 : 0x00) | (btnB ? 0x04 : 0x00);
+            // Mouse: Fire = Left Click (0x01), Reload = Right Click (0x02)
+            uint8_t mouse_btns = (fire ? 0x01 : 0x00) | (reload ? 0x02 : 0x00);
             send_ble_mouse(mouse_btns, (uint16_t)smooth_x, (uint16_t)smooth_y);
+            // Keyboard HID Codes: Up=0x52, Down=0x51, Right=0x4F, Enter=0x28, Esc=0x29
+            uint8_t keys[6] = {0};
+            int k = 0;
+            if (up && k < 6)
+                keys[k++] = 0x52;
+            if (down && k < 6)
+                keys[k++] = 0x51;
+            if (right && k < 6)
+                keys[k++] = 0x4F;
+            if (accept && k < 6)
+                keys[k++] = 0x28;
+            if (back && k < 6)
+                keys[k++] = 0x29;
+            if (memcmp(keys, prev_keys, sizeof(keys)) != 0)
+            {
+                send_ble_keyboard(keys);
+                memcpy(prev_keys, keys, sizeof(keys));
+            }
         }
         prev_fire = fire;
         vTaskDelay(pdMS_TO_TICKS(8)); // ~125 Hz polling rate

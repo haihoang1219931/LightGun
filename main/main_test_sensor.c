@@ -9,9 +9,9 @@
 static const char *TAG = "PIXART_IR";
 
 // 6-Wire ESP32-S3 Pinout
-#define SDA_PIN     GPIO_NUM_4   // Connect 6.78k pull-up to 3V3
-#define SCL_PIN     GPIO_NUM_5   // Connect 6.78k pull-up to 3V3
-#define CLK_PIN     GPIO_NUM_6   // 20 MHz external clock output
+#define SDA_PIN     GPIO_NUM_2   // Connect 6.78k pull-up to 3V3
+#define SCL_PIN     GPIO_NUM_3   // Connect 6.78k pull-up to 3V3
+#define CLK_PIN     GPIO_NUM_4   // 20 MHz external clock output
 #define RST_PIN     GPIO_NUM_9   // Active-low hardware reset
 
 #define I2C_PORT    I2C_NUM_0
