@@ -20,6 +20,8 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 #include "services/dis/ble_svc_dis.h"
+#include "store/config/ble_store_config.h"
+void ble_store_config_init(void);
 
 static const char *TAG = "IR_GUN_C3";
 
@@ -50,6 +52,7 @@ static const char *TAG = "IR_GUN_C3";
 typedef struct
 {
     float x, y;
+    float s;
     bool valid;
 } Point2D;
 
@@ -73,31 +76,38 @@ static bool hid_mouse_notify = false;
 static bool hid_kbd_notify = false;
 static uint8_t own_addr_type;
 
+// Single-Report Absolute Pointer (No Report ID -> exact 5-byte payload!)
 static const uint8_t hid_report_map[] = {
-    // Report ID 1: Absolute Mouse (Buttons + X, Y 0..32767)
-    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,
-    0x85, 0x01, 0x09, 0x01, 0xA1, 0x00,
-    0x05, 0x09, 0x19, 0x01, 0x29, 0x03,
-    0x15, 0x00, 0x25, 0x01, 0x95, 0x03,
-    0x75, 0x01, 0x81, 0x02, 0x95, 0x01,
-    0x75, 0x05, 0x81, 0x03, 0x05, 0x01,
-    0x09, 0x30, 0x09, 0x31, 0x15, 0x00,
-    0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02,
-    0x81, 0x02, 0xC0, 0xC0,
+    0x05, 0x0D,       // Usage Page (Digitizers)
+    0x09, 0x02,       // Usage (Pen)
+    0xA1, 0x01,       // Collection (Application)
+    0x09, 0x20,       //   Usage (Stylus)
+    0xA1, 0x00,       //   Collection (Physical)
+    0x09, 0x42,       //     Usage (Tip Switch -> Left Click / Fire)
+    0x09, 0x44,       //     Usage (Barrel Switch -> Right Click / Reload)
+    0x09, 0x32,       //     Usage (In Range)
+    0x15, 0x00,       //     Logical Minimum (0)
+    0x25, 0x01,       //     Logical Maximum (1)
+    0x75, 0x01,       //     Report Size (1)
+    0x95, 0x03,       //     Report Count (3)
+    0x81, 0x02,       //     Input (Data, Variable, Absolute)
+    0x95, 0x05,       //     Report Count (5) -> 5-bit padding
+    0x81, 0x03,       //     Input (Constant)
+    0x05, 0x01,       //     Usage Page (Generic Desktop)
+    0x09, 0x30,       //     Usage (X)
+    0x09, 0x31,       //     Usage (Y)
+    0x15, 0x00,       //     Logical Minimum (0)
+    0x26, 0xFF, 0x7F, //     Logical Maximum (32767)
+    0x75, 0x10,       //     Report Size (16)
+    0x95, 0x02,       //     Report Count (2)
+    0x81, 0x02,       //     Input (Data, Variable, Absolute)
+    0xC0,             //   End Collection
+    0xC0              // End Collection
+};
 
-    // Report ID 2: Standard 6-Key Keyboard (Arrows, Enter, Escape)
-    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01,
-    0x85, 0x02, 0x05, 0x07, 0x19, 0xE0,
-    0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
-    0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
-    0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
-    0x95, 0x06, 0x75, 0x08, 0x15, 0x00,
-    0x25, 0x65, 0x05, 0x07, 0x19, 0x00,
-    0x29, 0x65, 0x81, 0x00, 0xC0};
-
-static const uint8_t hid_info_val[] = {0x11, 0x01, 0x00, 0x03};
-static const uint8_t hid_ref_mouse[] = {0x01, 0x01};
-static const uint8_t hid_ref_kbd[] = {0x02, 0x01};
+static const uint8_t hid_info_val[]  = {0x11, 0x01, 0x00, 0x03};
+static const uint8_t hid_ref_mouse[] = {0x00, 0x01}; // Report ID 0 (None), Input Report (1)
+static const uint8_t hid_ref_kbd[]   = { 0x02, 0x01 }; // Report ID 2, Input
 static uint8_t hid_protocol_mode = 1;
 
 static int hid_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
@@ -123,29 +133,65 @@ static int hid_dsc_mouse_cb(uint16_t conn_handle, uint16_t attr_handle, struct b
     return os_mbuf_append(ctxt->om, hid_ref_mouse, sizeof(hid_ref_mouse)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
+static const uint8_t battery_level_val = 100;
+static const uint8_t pnp_id_val[] = {0x02, 0xAC, 0x05, 0x2C, 0x02, 0x10, 0x01};
+
+static int bas_dis_access_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    uint16_t uuid16 = ble_uuid_u16(ctxt->chr->uuid);
+    if (uuid16 == 0x2A19)
+        return os_mbuf_append(ctxt->om, &battery_level_val, 1) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    if (uuid16 == 0x2A50)
+        return os_mbuf_append(ctxt->om, pnp_id_val, sizeof(pnp_id_val)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    return 0;
+}
+
+static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = BLE_UUID16_DECLARE(0x180F),
+        .characteristics = (struct ble_gatt_chr_def[]){
+            {.uuid = BLE_UUID16_DECLARE(0x2A19), .access_cb = bas_dis_access_cb, .flags = BLE_GATT_CHR_F_READ},
+            {0}
+        }
+    },
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = BLE_UUID16_DECLARE(0x180A),
+        .characteristics = (struct ble_gatt_chr_def[]){
+            {.uuid = BLE_UUID16_DECLARE(0x2A50), .access_cb = bas_dis_access_cb, .flags = BLE_GATT_CHR_F_READ},
+            {0}
+        }
+    },
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = BLE_UUID16_DECLARE(0x1812),
+        .characteristics = (struct ble_gatt_chr_def[]){
+            {.uuid = BLE_UUID16_DECLARE(0x2A4A), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ},
+            {.uuid = BLE_UUID16_DECLARE(0x2A4B), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ},
+            {.uuid = BLE_UUID16_DECLARE(0x2A4E), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP},
+            {.uuid = BLE_UUID16_DECLARE(0x2A4C), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_WRITE_NO_RSP},
+            {
+                .uuid = BLE_UUID16_DECLARE(0x2A4D),
+                .access_cb = hid_chr_access_cb,
+                .val_handle = &hid_mouse_handle,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
+                .descriptors = (struct ble_gatt_dsc_def[]){
+                    {.uuid = BLE_UUID16_DECLARE(0x2908), .att_flags = BLE_ATT_F_READ, .access_cb = hid_dsc_mouse_cb},
+                    {0}
+                }
+            },
+            {0}
+        }
+    },
+    {0}
+};
+
+
 static int hid_dsc_kbd_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
     return os_mbuf_append(ctxt->om, hid_ref_kbd, sizeof(hid_ref_kbd)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
-
-static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
-    {.type = BLE_GATT_SVC_TYPE_PRIMARY,
-     .uuid = BLE_UUID16_DECLARE(0x1812),
-     .characteristics = (struct ble_gatt_chr_def[]){
-         {.uuid = BLE_UUID16_DECLARE(0x2A4A), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ},
-         {.uuid = BLE_UUID16_DECLARE(0x2A4B), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ},
-         {.uuid = BLE_UUID16_DECLARE(0x2A4E), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP},
-         {.uuid = BLE_UUID16_DECLARE(0x2A4C), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_WRITE_NO_RSP},
-         {.uuid = BLE_UUID16_DECLARE(0x2A4D),
-          .access_cb = hid_chr_access_cb,
-          .val_handle = &hid_mouse_handle,
-          .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_READ_ENC,
-          .descriptors = (struct ble_gatt_dsc_def[]){
-              {.uuid = BLE_UUID16_DECLARE(0x2908), .att_flags = BLE_ATT_F_READ, .access_cb = hid_dsc_mouse_cb},
-              {0}}},
-         {.uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = hid_chr_access_cb, .val_handle = &hid_kbd_handle, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_READ_ENC, .descriptors = (struct ble_gatt_dsc_def[]){{.uuid = BLE_UUID16_DECLARE(0x2908), .att_flags = BLE_ATT_F_READ, .access_cb = hid_dsc_kbd_cb}, {0}}},
-         {0}}},
-    {0}};
 
 typedef struct __attribute__((packed))
 {
@@ -200,10 +246,10 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
         ble_app_advertise();
         return 0;
     case BLE_GAP_EVENT_SUBSCRIBE:
-        if (event->subscribe.attr_handle == hid_mouse_handle)
+        if (event->subscribe.attr_handle == hid_mouse_handle) {
             hid_mouse_notify = event->subscribe.cur_notify;
-        if (event->subscribe.attr_handle == hid_kbd_handle)
-            hid_kbd_notify = event->subscribe.cur_notify;
+            ESP_LOGI(TAG, "Windows subscribed to pointer! notify=%d", hid_mouse_notify);
+        }
         return 0;
     default:
         return 0;
@@ -212,23 +258,34 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
 
 static void ble_app_advertise(void)
 {
+    // Put Flags + Appearance + HID UUID + Short Name ("C3-Gun") ALL in Primary 31-byte Packet!
+    // Total size: 3 + 4 + 4 + (2 + 6) = 19 bytes (well under 31-byte limit)
     struct ble_hs_adv_fields fields = {0};
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    fields.appearance = 0x03C2;
+    fields.appearance = 0x03C2; // HID Mouse
     fields.appearance_is_present = 1;
     fields.uuids16 = (ble_uuid16_t[]){BLE_UUID16_INIT(0x1812)};
     fields.num_uuids16 = 1;
     fields.uuids16_is_complete = 1;
-    const char *name = "ESP32-C3 LightGun";
+
+    const char *name = "C3-Gun";
     fields.name = (uint8_t *)name;
     fields.name_len = strlen(name);
     fields.name_is_complete = 1;
-    ble_gap_adv_set_fields(&fields);
+
+    int rc = ble_gap_adv_set_fields(&fields);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "ble_gap_adv_set_fields failed: %d", rc);
+        return;
+    }
 
     struct ble_gap_adv_params adv_params = {0};
     adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
     adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    ble_gap_adv_start(own_addr_type, NULL, BLE_HS_FOREVER, &adv_params, ble_gap_event_cb, NULL);
+    rc = ble_gap_adv_start(own_addr_type, NULL, BLE_HS_FOREVER, &adv_params, ble_gap_event_cb, NULL);
+    if (rc == 0) {
+        ESP_LOGI(TAG, "BLE Advertising started! Look for 'C3-Gun' on PC.");
+    }
 }
 
 static void ble_on_sync(void)
@@ -516,6 +573,7 @@ void app_main(void)
     ble_gatts_count_cfg(gatt_svr_svcs);
     ble_gatts_add_svcs(gatt_svr_svcs);
     ble_svc_gap_device_name_set("ESP32-C3 LightGun");
+    ble_store_config_init();
     nimble_port_freertos_init(nimble_host_task);
     // Initialize PixArt IR Camera on GPIO 2, 3, 4 (RST tied to 3V3)
     start_camera_clock();
@@ -544,8 +602,8 @@ void app_main(void)
     write_reg(0x33, 0x03);
     write_reg(0x30, 0x08);
     vTaskDelay(pdMS_TO_TICKS(100));
-    const Point2D canonical_quad[4] = {{0.0f, 0.0f, true}, {1.0f, 0.0f, true}, {1.0f, 1.0f, true}, {0.0f, 1.0f, true}};
-    const Point2D screen_corners[4] = {{0.0f, 0.0f, true}, {1.0f, 0.0f, true}, {1.0f, 1.0f, true}, {0.0f, 1.0f, true}};
+    const Point2D canonical_quad[4] = {{0.0f, 0.0f, 0.0f, true}, {1.0f, 0.0f, 0.0f, true}, {1.0f, 1.0f, 0.0f, true}, {0.0f, 1.0f, 0.0f, true}};
+    const Point2D screen_corners[4] = {{0.0f, 0.0f, 0.0f, true}, {1.0f, 0.0f, 0.0f, true}, {1.0f, 1.0f, 0.0f, true}, {0.0f, 1.0f, 0.0f, true}};
     uint8_t reg_addr = 0x36;
     uint8_t data[13] = {0};
     bool is_calib_mode = false;
@@ -631,34 +689,34 @@ void app_main(void)
             combo_hold_start_ms = 0;
             combo_triggered = false;
         }
-        // 2. Read PixArt IR Camera Frame
+                // 2. Read PixArt IR Camera Frame
         ir_tracking_valid = false;
         if (i2c_master_transmit(dev_handle, &reg_addr, 1, 50) == ESP_OK &&
             i2c_master_receive(dev_handle, data, sizeof(data), 50) == ESP_OK)
         {
-            int x[4], y[4], s[4];
-            for (int i = 0; i < 4; i++) {
-                int offset = (i * 3) + 1; // 3 bytes per dot, skipping data[0]!
-                x[i] = 1023 - (data[offset] | ((data[offset + 2] & 0x30) << 4));
-                y[i] = (data[offset + 1] | ((data[offset + 2] & 0xC0) << 2));
-                s[i] = (x[i] < 1023 && y[i] < 768) ? 4 : 15; // Fixed display radius (3-byte mode has no size byte)
-            }
-
-            printf("IR,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
-                   x[0], y[0], s[0],
-                   x[1], y[1], s[1],
-                   x[2], y[2], s[2],
-                   x[3], y[3], s[3]);
             Point2D raw[4], ordered[4];
             for (int i = 0; i < 4; i++)
             {
-                int offset = (i * 3) + 1;
-                int x = 1023 - (data[offset] | ((data[offset + 2] & 0x30) << 4));
-                int y = (data[offset + 1] | ((data[offset + 2] & 0xC0) << 2));
-                raw[i].valid = (x < 1023 && y < 768);
-                raw[i].x = (float)x;
-                raw[i].y = (float)y;
+                int offset = (i * 3) + 1; // 3 bytes per dot, skipping data[0]
+                int rx = data[offset] | ((data[offset + 2] & 0x30) << 4);
+                int ry = data[offset + 1] | ((data[offset + 2] & 0xC0) << 2);
+
+                // Check validity BEFORE inverting!
+                bool is_valid = (rx < 1023 && ry < 768);
+                raw[i].valid = is_valid;
+                raw[i].x = is_valid ? (1023.0f - (float)rx) : 1023.0f;
+                raw[i].y = is_valid ? ((float)ry) : 767;
+                raw[i].s = is_valid ? 4.0f : 15.0f;
             }
+
+            if (is_calib_mode) {
+                printf("IR,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
+                       (int)raw[0].x, (int)raw[0].y, (int)raw[0].s,
+                       (int)raw[1].x, (int)raw[1].y, (int)raw[1].s,
+                       (int)raw[2].x, (int)raw[2].y, (int)raw[2].s,
+                       (int)raw[3].x, (int)raw[3].y, (int)raw[3].s);
+            }
+
             if (sort_and_recover_corners(raw, ordered))
             {
                 float h_frame[8];
@@ -669,6 +727,7 @@ void app_main(void)
                 }
             }
         }
+
         // 3. Mode Execution
         if (is_calib_mode)
         {
@@ -724,9 +783,10 @@ void app_main(void)
                 smooth_x = smooth_x * 0.65f + (sx * 32767.0f) * 0.35f;
                 smooth_y = smooth_y * 0.65f + (sy * 32767.0f) * 0.35f;
             }
-            // Mouse: Fire = Left Click (0x01), Reload = Right Click (0x02)
-            uint8_t mouse_btns = (fire ? 0x01 : 0x00) | (reload ? 0x02 : 0x00);
+            // Bit 0 = Fire (Left Click), Bit 1 = Reload (Right Click), Bit 2 = In Range (0x04)
+            uint8_t mouse_btns = 0x04 | (fire ? 0x01 : 0x00) | (reload ? 0x02 : 0x00);
             send_ble_mouse(mouse_btns, (uint16_t)smooth_x, (uint16_t)smooth_y);
+
             // Keyboard HID Codes: Up=0x52, Down=0x51, Left=0x50, Right=0x4F, Enter=0x28, Esc=0x29
             uint8_t keys[6] = {0};
             int k = 0;
