@@ -147,6 +147,39 @@ static int bas_dis_access_cb(uint16_t conn_handle, uint16_t attr_handle, struct 
     return 0;
 }
 
+// --- Custom BLE Telemetry Service (0xFFF0 -> Notify 0xFFF1) ---
+static uint16_t telem_val_handle;
+static bool telem_notify_enabled = false;
+
+typedef struct __attribute__((packed))
+{
+    uint8_t mode;        // 0 = Play, 1 = Calib
+    uint8_t buttons;     // Bitmask of all 8 buttons
+    uint8_t status;      // Bits 0..3 = calibrated corners, Bit 4 = tracking valid
+    uint8_t reserved;
+    uint16_t ir_x[4];    // 4 IR dot X coordinates
+    uint16_t ir_y[4];    // 4 IR dot Y coordinates
+} ble_gun_telemetry_t;
+
+static ble_gun_telemetry_t latest_telem = {0};
+
+static int telem_access_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        return os_mbuf_append(ctxt->om, &latest_telem, sizeof(latest_telem)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    return 0;
+}
+
+static void send_ble_telemetry(const ble_gun_telemetry_t *pkt)
+{
+    if (hid_conn_handle == BLE_HS_CONN_HANDLE_NONE || !telem_notify_enabled)
+        return;
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(pkt, sizeof(ble_gun_telemetry_t));
+    if (om)
+        ble_gatts_notify_custom(hid_conn_handle, telem_val_handle, om);
+}
+
 static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
@@ -181,6 +214,20 @@ static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
                     {.uuid = BLE_UUID16_DECLARE(0x2908), .att_flags = BLE_ATT_F_READ, .access_cb = hid_dsc_mouse_cb},
                     {0}
                 }
+            },
+            {0}
+        }
+    },
+    // 4. Custom Telemetry Service for Python Visualizer (0xFFF0 -> 0xFFF1)
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = BLE_UUID16_DECLARE(0xFFF0),
+        .characteristics = (struct ble_gatt_chr_def[]){
+            {
+                .uuid = BLE_UUID16_DECLARE(0xFFF1),
+                .access_cb = telem_access_cb,
+                .val_handle = &telem_val_handle,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
             },
             {0}
         }
@@ -243,15 +290,17 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
         hid_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         hid_mouse_notify = false;
         hid_kbd_notify = false;
-        ESP_LOGI(TAG, "Bluetooth disconnected, advertising...");
+        telem_notify_enabled = false;
         ble_app_advertise();
         return 0;
+
     case BLE_GAP_EVENT_SUBSCRIBE:
-        if (event->subscribe.attr_handle == hid_mouse_handle) {
+        if (event->subscribe.attr_handle == hid_mouse_handle)
             hid_mouse_notify = event->subscribe.cur_notify;
-            ESP_LOGI(TAG, "Windows subscribed to pointer! notify=%d", hid_mouse_notify);
-        }
+        if (event->subscribe.attr_handle == telem_val_handle)
+            telem_notify_enabled = event->subscribe.cur_notify;
         return 0;
+    
     default:
         return 0;
     }
@@ -389,6 +438,10 @@ static void apply_homography(const float h[8], float x, float y, float *out_x, f
     *out_x = (h[0] * x + h[1] * y + h[2]) / w;
     *out_y = (h[3] * x + h[4] * y + h[5]) / w;
 }
+// Persistent corner history so tilting the gun never swaps corner indices (0=TL, 1=TR, 2=BR, 3=BL)
+static Point2D prev_corners[4] = {0};
+static bool has_corner_lock = false;
+
 static bool sort_and_recover_corners(Point2D raw[4], Point2D ordered[4])
 {
     Point2D valid_pts[4];
@@ -399,81 +452,109 @@ static bool sort_and_recover_corners(Point2D raw[4], Point2D ordered[4])
             valid_pts[n++] = raw[i];
     }
     if (n < 3)
+    {
+        has_corner_lock = false; // Lost tracking; re-acquire cleanly when 4 dots return
         return false;
-    float cx = 0, cy = 0;
-    for (int i = 0; i < n; i++)
-    {
-        cx += valid_pts[i].x;
-        cy += valid_pts[i].y;
     }
-    cx /= n;
-    cy /= n;
-    for (int i = 0; i < n - 1; i++)
+
+    // 1. Initial lock: require all 4 dots once to establish TL, TR, BR, BL order
+    if (!has_corner_lock)
     {
-        for (int j = i + 1; j < n; j++)
+        if (n < 4) return false;
+
+        float cx = 0, cy = 0;
+        for (int i = 0; i < 4; i++) { cx += valid_pts[i].x; cy += valid_pts[i].y; }
+        cx /= 4.0f; cy /= 4.0f;
+
+        // Sort clockwise around centroid: angles in [-PI, PI] -> TL (-3PI/4), TR (-PI/4), BR (+PI/4), BL (+3PI/4)
+        for (int i = 0; i < 3; i++)
         {
-            float a1 = atan2f(valid_pts[i].y - cy, valid_pts[i].x - cx);
-            float a2 = atan2f(valid_pts[j].y - cy, valid_pts[j].x - cx);
-            if (a1 > a2)
+            for (int j = i + 1; j < 4; j++)
             {
-                Point2D tmp = valid_pts[i];
-                valid_pts[i] = valid_pts[j];
-                valid_pts[j] = tmp;
+                float a1 = atan2f(valid_pts[i].y - cy, valid_pts[i].x - cx);
+                float a2 = atan2f(valid_pts[j].y - cy, valid_pts[j].x - cx);
+                if (a1 > a2)
+                {
+                    Point2D tmp = valid_pts[i];
+                    valid_pts[i] = valid_pts[j];
+                    valid_pts[j] = tmp;
+                }
             }
         }
-    }
-    if (n == 4)
-    {
         for (int i = 0; i < 4; i++)
+        {
             ordered[i] = valid_pts[i];
+            prev_corners[i] = valid_pts[i];
+        }
+        has_corner_lock = true;
         return true;
     }
-    for (int i = 0; i < 4; i++)
-        ordered[i].valid = false;
-    for (int i = 0; i < 3; i++)
+
+    // 2. Locked tracking: greedily match each detected dot to its nearest previous corner
+    for (int i = 0; i < 4; i++) ordered[i].valid = false;
+    bool dot_used[4] = {false, false, false, false};
+
+    for (int match = 0; match < n; match++)
     {
-        int slot = 0;
-        if (valid_pts[i].x >= cx && valid_pts[i].y < cy)
-            slot = 1;
-        if (valid_pts[i].x >= cx && valid_pts[i].y >= cy)
-            slot = 2;
-        if (valid_pts[i].x < cx && valid_pts[i].y >= cy)
-            slot = 3;
-        ordered[slot] = valid_pts[i];
+        float best_dist2 = 1e9f;
+        int best_dot = -1;
+        int best_slot = -1;
+
+        for (int d = 0; d < n; d++)
+        {
+            if (dot_used[d]) continue;
+            for (int c = 0; c < 4; c++)
+            {
+                if (ordered[c].valid) continue;
+                float dx = valid_pts[d].x - prev_corners[c].x;
+                float dy = valid_pts[d].y - prev_corners[c].y;
+                float dist2 = dx * dx + dy * dy;
+                if (dist2 < best_dist2)
+                {
+                    best_dist2 = dist2;
+                    best_dot = d;
+                    best_slot = c;
+                }
+            }
+        }
+
+        // Reject wild jump (> 150px in 8ms) to prevent false lock
+        if (best_dot != -1 && best_slot != -1 && best_dist2 < (150.0f * 150.0f))
+        {
+            ordered[best_slot] = valid_pts[best_dot];
+            ordered[best_slot].valid = true;
+            dot_used[best_dot] = true;
+        }
     }
+
+    // 3. Reconstruct 1 missing corner if only 3 matched
     int missing = -1, count = 0;
     for (int i = 0; i < 4; i++)
     {
-        if (ordered[i].valid)
-            count++;
-        else
-            missing = i;
+        if (ordered[i].valid) count++;
+        else missing = i;
     }
-    if (count != 3)
+
+    if (count < 3)
+    {
+        has_corner_lock = false;
         return false;
-    if (missing == 0)
-    {
-        ordered[0].x = ordered[1].x + ordered[3].x - ordered[2].x;
-        ordered[0].y = ordered[1].y + ordered[3].y - ordered[2].y;
     }
-    if (missing == 1)
+
+    if (count == 3)
     {
-        ordered[1].x = ordered[0].x + ordered[2].x - ordered[3].x;
-        ordered[1].y = ordered[0].y + ordered[2].y - ordered[3].y;
+        if (missing == 0) { ordered[0].x = ordered[1].x + ordered[3].x - ordered[2].x; ordered[0].y = ordered[1].y + ordered[3].y - ordered[2].y; }
+        if (missing == 1) { ordered[1].x = ordered[0].x + ordered[2].x - ordered[3].x; ordered[1].y = ordered[0].y + ordered[2].y - ordered[3].y; }
+        if (missing == 2) { ordered[2].x = ordered[1].x + ordered[3].x - ordered[0].x; ordered[2].y = ordered[1].y + ordered[3].y - ordered[0].y; }
+        if (missing == 3) { ordered[3].x = ordered[0].x + ordered[2].x - ordered[1].x; ordered[3].y = ordered[0].y + ordered[2].y - ordered[1].y; }
+        ordered[missing].valid = true;
     }
-    if (missing == 2)
-    {
-        ordered[2].x = ordered[1].x + ordered[3].x - ordered[0].x;
-        ordered[2].y = ordered[1].y + ordered[3].y - ordered[0].y;
-    }
-    if (missing == 3)
-    {
-        ordered[3].x = ordered[0].x + ordered[2].x - ordered[1].x;
-        ordered[3].y = ordered[0].y + ordered[2].y - ordered[1].y;
-    }
-    ordered[missing].valid = true;
+
+    // Save current corners for next frame
+    for (int i = 0; i < 4; i++) prev_corners[i] = ordered[i];
     return true;
 }
+
 // --- Non-blocking 20 ms Software Debouncer ---
 typedef struct
 {
@@ -603,7 +684,12 @@ void app_main(void)
     write_reg(0x33, 0x03);
     write_reg(0x30, 0x08);
     vTaskDelay(pdMS_TO_TICKS(100));
-    const Point2D canonical_quad[4] = {{0.0f, 0.0f, 0.0f, true}, {1.0f, 0.0f, 0.0f, true}, {1.0f, 1.0f, 0.0f, true}, {0.0f, 1.0f, 0.0f, true}};
+    const Point2D canonical_quad[4] = {
+        {0.0f, 0.0f, 0.0f, true},
+        {1.777f, 0.0f, 0.0f, true},
+        {1.777f, 1.0f, 0.0f, true},
+        {0.0f, 1.0f, 0.0f, true}
+    };
     const Point2D screen_corners[4] = {{0.0f, 0.0f, 0.0f, true}, {1.0f, 0.0f, 0.0f, true}, {1.0f, 1.0f, 0.0f, true}, {0.0f, 1.0f, 0.0f, true}};
     uint8_t reg_addr = 0x36;
     uint8_t data[13] = {0};
@@ -663,8 +749,8 @@ void app_main(void)
                 }
                 else
                 {
-                    if (shot_counts[0] >= 3 && shot_counts[1] >= 3 &&
-                        shot_counts[2] >= 3 && shot_counts[3] >= 3)
+                    if (shot_counts[0] >= 1 && shot_counts[1] >= 1 &&
+                        shot_counts[2] >= 1 && shot_counts[3] >= 1)
                     {
                         Point2D avg_src[4];
                         for (int c = 0; c < 4; c++)
@@ -690,12 +776,12 @@ void app_main(void)
             combo_hold_start_ms = 0;
             combo_triggered = false;
         }
-                // 2. Read PixArt IR Camera Frame
+        // 2. Read PixArt IR Camera Frame
+        Point2D raw[4], ordered[4];
         ir_tracking_valid = false;
         if (i2c_master_transmit(dev_handle, &reg_addr, 1, 50) == ESP_OK &&
             i2c_master_receive(dev_handle, data, sizeof(data), 50) == ESP_OK)
-        {
-            Point2D raw[4], ordered[4];
+        {            
             for (int i = 0; i < 4; i++)
             {
                 int offset = (i * 3) + 1; // 3 bytes per dot, skipping data[0]
@@ -706,7 +792,7 @@ void app_main(void)
                 bool is_valid = (rx < 1023 && ry < 768);
                 raw[i].valid = is_valid;
                 raw[i].x = is_valid ? (1023.0f - (float)rx) : 1023.0f;
-                raw[i].y = is_valid ? ((float)ry) : 767;
+                raw[i].y = is_valid ? ((float)ry) : 767.0f;
                 raw[i].s = is_valid ? 4.0f : 15.0f;
             }
 
@@ -751,14 +837,14 @@ void app_main(void)
                     {
                         ESP_LOGW(TAG, "Shot ignored: fewer than 3 IR LEDs visible!");
                     }
-                    else if (shot_counts[corner] < 3)
+                    else if (shot_counts[corner] < 1)
                     {
                         shot_sum_x[corner] += raw_aim_x;
                         shot_sum_y[corner] += raw_aim_y;
                         shot_counts[corner]++;
-                        ESP_LOGI(TAG, "Corner %d shot %d/3 recorded: (%.4f, %.4f)",
+                        ESP_LOGI(TAG, "Corner %d shot %d/1 recorded: (%.4f, %.4f)",
                                  corner, shot_counts[corner], raw_aim_x, raw_aim_y);
-                        blink_calib_led((shot_counts[corner] == 3) ? 3 : 1);
+                        blink_calib_led((shot_counts[corner] == 1) ? 3 : 1);
                     }
                 }
             }
@@ -810,6 +896,40 @@ void app_main(void)
                 memcpy(prev_keys, keys, sizeof(keys));
             }
         }
+                // Send live telemetry over BLE (0xFFF1)
+        ble_gun_telemetry_t telem = {
+            .mode = is_calib_mode ? 1 : 0,
+            .buttons = (fire   ? (1 << 0) : 0) | (reload ? (1 << 1) : 0) |
+                       (up     ? (1 << 2) : 0) | (right  ? (1 << 3) : 0) |
+                       (down   ? (1 << 4) : 0) | (left   ? (1 << 5) : 0) |
+                       (accept ? (1 << 6) : 0) | (back   ? (1 << 7) : 0),
+            .status = ((shot_counts[0] > 0) ? (1 << 0) : 0) |
+                      ((shot_counts[1] > 0) ? (1 << 1) : 0) |
+                      ((shot_counts[2] > 0) ? (1 << 2) : 0) |
+                      ((shot_counts[3] > 0) ? (1 << 3) : 0) |
+                      (ir_tracking_valid ? (1 << 4) : 0),
+            .reserved = 0
+        };
+        for (int i = 0; i < 4; i++) {
+            telem.ir_x[i] = raw[i].valid ? (uint16_t)raw[i].x : 1023;
+            telem.ir_y[i] = raw[i].valid ? (uint16_t)raw[i].y : 1023;
+        }
+        send_ble_telemetry(&telem);
+        latest_telem.mode = is_calib_mode ? 1 : 0;
+        latest_telem.buttons = (fire ? (1 << 0) : 0) | (reload ? (1 << 1) : 0) |
+                               (up   ? (1 << 2) : 0) | (right  ? (1 << 3) : 0) |
+                               (down ? (1 << 4) : 0) | (left   ? (1 << 5) : 0) |
+                               (accept ? (1 << 6) : 0) | (back ? (1 << 7) : 0);
+        latest_telem.status = ((shot_counts[0] > 0) ? (1 << 0) : 0) |
+                              ((shot_counts[1] > 0) ? (1 << 1) : 0) |
+                              ((shot_counts[2] > 0) ? (1 << 2) : 0) |
+                              ((shot_counts[3] > 0) ? (1 << 3) : 0) |
+                              (ir_tracking_valid ? (1 << 4) : 0);
+        for (int i = 0; i < 4; i++) {
+            latest_telem.ir_x[i] = raw[i].valid ? (uint16_t)raw[i].x : 1023;
+            latest_telem.ir_y[i] = raw[i].valid ? (uint16_t)raw[i].y : 1023;
+        }
+
         prev_fire = fire;
         vTaskDelay(pdMS_TO_TICKS(8)); // ~125 Hz polling rate
     }

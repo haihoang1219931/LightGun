@@ -2,7 +2,7 @@ import serial
 import pygame
 import sys
 
-COM_PORT = "COM11"  # Your ESP32-C3 COM port
+COM_PORT = "COM10"  # Your ESP32-C3 COM port
 BAUD_RATE = 115200
 
 SENSOR_W = 1024
