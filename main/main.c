@@ -44,7 +44,7 @@ static const char *TAG = "IR_GUN_C3";
 #define LED_MODE_PIN GPIO_NUM_8 // HIGH = Play LED ON, LOW = Calib LED ON, INPUT = Both OFF
 
 #define I2C_PORT I2C_NUM_0
-#define I2C_FREQ_HZ 100000
+#define I2C_FREQ_HZ 400000
 #define IR_ADDR 0x58
 #define CALIB_MAGIC 0xCAFE5678
 #define HOLD_3SEC_MS 3000
@@ -232,12 +232,22 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
         {
             hid_conn_handle = event->connect.conn_handle;
             ble_gap_security_initiate(hid_conn_handle);
+
+            // Request lowest possible BLE HID latency (7.5ms - 11.25ms)
+            struct ble_gap_upd_params conn_params = {
+                .itvl_min = 6,   // 6 * 1.25ms = 7.5ms
+                .itvl_max = 9,   // 9 * 1.25ms = 11.25ms
+                .latency = 0,
+                .supervision_timeout = 200,
+            };
+            ble_gap_update_params(hid_conn_handle, &conn_params);
         }
         else
         {
             ble_app_advertise();
         }
         return 0;
+
     case BLE_GAP_EVENT_DISCONNECT:
         hid_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         hid_mouse_notify = false;
@@ -782,11 +792,32 @@ void app_main(void)
                     sy = 0.0f;
                 if (sy > 1.0f)
                     sy = 1.0f;
-                smooth_x = smooth_x * 0.65f + (sx * 32767.0f) * 0.35f;
-                smooth_y = smooth_y * 0.65f + (sy * 32767.0f) * 0.35f;
+                float target_x = sx * 32767.0f;
+                float target_y = sy * 32767.0f;
+
+                // Snappy 75% weight on new sample (eliminates sluggish/cached feel)
+                smooth_x = smooth_x * 0.25f + target_x * 0.75f;
+                smooth_y = smooth_y * 0.25f + target_y * 0.75f;
             }
+
             uint8_t mouse_btns = 0x04 | (fire ? 0x01 : 0x00) | (reload ? 0x02 : 0x00);
-            send_ble_mouse(mouse_btns, (uint16_t)smooth_x, (uint16_t)smooth_y);
+            uint16_t out_x = (uint16_t)smooth_x;
+            uint16_t out_y = (uint16_t)smooth_y;
+
+            // Only transmit BLE notification when position moves >15 units or buttons change
+            // Prevents NimBLE TX mbuf queue backlog!
+            static uint16_t last_sent_x = 0, last_sent_y = 0;
+            static uint8_t last_sent_btns = 0;
+            if (mouse_btns != last_sent_btns ||
+                abs((int)out_x - (int)last_sent_x) > 15 ||
+                abs((int)out_y - (int)last_sent_y) > 15)
+            {
+                send_ble_mouse(mouse_btns, out_x, out_y);
+                last_sent_x = out_x;
+                last_sent_y = out_y;
+                last_sent_btns = mouse_btns;
+            }
+
             uint8_t keys[6] = {0};
             int k = 0;
             if (up && k < 6)
