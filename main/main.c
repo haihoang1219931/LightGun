@@ -848,7 +848,7 @@ void app_main(void)
                 smooth_y = smooth_y * 0.25f + target_y * 0.75f;
             }
 
-            uint8_t mouse_btns = 0x04 | (fire ? 0x01 : 0x00) | (reload ? 0x02 : 0x00);
+            uint8_t mouse_btns = (fire ? 0x01 : 0x00) | (reload ? 0x02 : 0x00);
             uint16_t out_x = (uint16_t)smooth_x;
             uint16_t out_y = (uint16_t)smooth_y;
 
