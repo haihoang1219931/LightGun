@@ -28,17 +28,18 @@ static const char *TAG = "IR_GUN_C3";
 #define SCL_PIN GPIO_NUM_3 // + 6.78k pull-up to 3V3
 #define CLK_PIN GPIO_NUM_4 // 20 MHz clock output
 
-// --- 7 Controller Buttons (Active-Low to GND; GPIO 9 & 21 Unused) ---
+// --- 8 Controller Buttons (Active-Low to GND; GPIO 9 Unused) ---
 #define BTN_FIRE_PIN GPIO_NUM_0    // Fire (Left Mouse Click)
 #define BTN_RELOAD_PIN GPIO_NUM_1  // Reload (Right Mouse Click)
 #define BTN_UP_PIN GPIO_NUM_5      // D-Pad Up (Calib: Top-Left)
 #define BTN_RIGHT_PIN GPIO_NUM_6   // D-Pad Right (Calib: Top-Right)
 #define BTN_DOWN_PIN GPIO_NUM_7    // D-Pad Down (Calib: Bottom-Right)
-#define BTN_BACK_PIN GPIO_NUM_10   // Back / Esc (Calib: Bottom-Left)
+#define BTN_LEFT_PIN GPIO_NUM_21   // D-Pad Left (Calib: Bottom-Left)
+#define BTN_BACK_PIN GPIO_NUM_10   // Back / Esc
 #define BTN_ACCEPT_PIN GPIO_NUM_20 // Accept / Enter
 
 // --- Single Complementary Mode LED Pin ---
-#define LED_MODE_PIN GPIO_NUM_8 // HIGH = Play LED ON, LOW = Calib LED ON
+#define LED_MODE_PIN GPIO_NUM_8 // HIGH = Play LED ON, LOW = Calib LED ON, INPUT = Both OFF
 
 #define I2C_PORT I2C_NUM_0
 #define I2C_FREQ_HZ 100000
@@ -184,6 +185,7 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
         {
             hid_conn_handle = event->connect.conn_handle;
             ble_gap_security_initiate(hid_conn_handle);
+            ESP_LOGI(TAG, "Bluetooth connected!");
         }
         else
         {
@@ -194,6 +196,7 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
         hid_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         hid_mouse_notify = false;
         hid_kbd_notify = false;
+        ESP_LOGI(TAG, "Bluetooth disconnected, advertising...");
         ble_app_advertise();
         return 0;
     case BLE_GAP_EVENT_SUBSCRIBE:
@@ -265,6 +268,7 @@ static bool load_calib_nvs(void)
     nvs_close(handle);
     return (err == ESP_OK && calib_data.magic == CALIB_MAGIC);
 }
+
 // --- Homography & 4-Point Recovery Math ---
 static bool solve_homography(const Point2D src[4], const Point2D dst[4], float h[8])
 {
@@ -273,18 +277,18 @@ static bool solve_homography(const Point2D src[4], const Point2D dst[4], float h
     {
         float x = src[i].x, y = src[i].y;
         float u = dst[i].x, v = dst[i].y;
-        A[2*i][0] = x;
-        A[2*i][1] = y;
-        A[2*i][2] = 1.0f;
-        A[2*i][6] = -u * x;
-        A[2*i][7] = -u * y;
-        A[2*i][8] = u;
-        A[2*i + 1][3] = x;
-        A[2*i + 1][4] = y;
-        A[2*i + 1][5] = 1.0f;
-        A[2*i + 1][6] = -v * x;
-        A[2*i + 1][7] = -v * y;
-        A[2*i + 1][8] = v;
+        A[2 * i][0] = x;
+        A[2 * i][1] = y;
+        A[2 * i][2] = 1.0f;
+        A[2 * i][6] = -u * x;
+        A[2 * i][7] = -u * y;
+        A[2 * i][8] = u;
+        A[2 * i + 1][3] = x;
+        A[2 * i + 1][4] = y;
+        A[2 * i + 1][5] = 1.0f;
+        A[2 * i + 1][6] = -v * x;
+        A[2 * i + 1][7] = -v * y;
+        A[2 * i + 1][8] = v;
     }
     for (int col = 0; col < 8; col++)
     {
@@ -412,33 +416,39 @@ static bool sort_and_recover_corners(Point2D raw[4], Point2D ordered[4])
     ordered[missing].valid = true;
     return true;
 }
-// Non-blocking 20 ms software debouncer
-typedef struct {
+// --- Non-blocking 20 ms Software Debouncer ---
+typedef struct
+{
     gpio_num_t pin;
     bool stable_state;
     bool last_raw;
     int64_t last_change_ms;
 } DebounceBtn_t;
-
-static bool read_debounced(DebounceBtn_t *btn, int64_t now_ms) {
+static bool read_debounced(DebounceBtn_t *btn, int64_t now_ms)
+{
     bool raw = (gpio_get_level(btn->pin) == 0);
-    if (raw != btn->last_raw) {
+    if (raw != btn->last_raw)
+    {
         btn->last_raw = raw;
         btn->last_change_ms = now_ms;
-    } else if ((now_ms - btn->last_change_ms) >= 20) {
+    }
+    else if ((now_ms - btn->last_change_ms) >= 20)
+    {
         btn->stable_state = raw;
     }
     return btn->stable_state;
 }
-
-// Blink ONLY the Calib LED (Hi-Z input keeps Play LED completely off)
-static void blink_calib_led(int count) {
-    for (int i = 0; i < count; i++) {
+// --- Blink ONLY the Calib LED (Hi-Z input keeps Play LED completely off) ---
+static void blink_calib_led(int count)
+{
+    for (int i = 0; i < count; i++)
+    {
         gpio_set_direction(LED_MODE_PIN, GPIO_MODE_INPUT);
         vTaskDelay(pdMS_TO_TICKS(100));
         gpio_set_direction(LED_MODE_PIN, GPIO_MODE_OUTPUT);
         gpio_set_level(LED_MODE_PIN, 0);
-        if (i < count - 1) {
+        if (i < count - 1)
+        {
             vTaskDelay(pdMS_TO_TICKS(100));
         }
     }
@@ -446,13 +456,15 @@ static void blink_calib_led(int count) {
 // --- Hardware Init ---
 static void init_gpio_ui(void)
 {
-    gpio_reset_pin(BTN_ACCEPT_PIN); // GPIO 20
+    gpio_reset_pin(BTN_ACCEPT_PIN); // GPIO 20 (UART0 RX)
+    gpio_reset_pin(BTN_LEFT_PIN);   // GPIO 21 (UART0 TX)
     gpio_reset_pin(LED_MODE_PIN);   // GPIO 8
+    gpio_set_pull_mode(LED_MODE_PIN, GPIO_FLOATING);
     gpio_config_t btn_conf = {
         .pin_bit_mask = (1ULL << BTN_FIRE_PIN) | (1ULL << BTN_RELOAD_PIN) |
                         (1ULL << BTN_UP_PIN) | (1ULL << BTN_RIGHT_PIN) |
                         (1ULL << BTN_DOWN_PIN) | (1ULL << BTN_BACK_PIN) |
-                        (1ULL << BTN_ACCEPT_PIN),
+                        (1ULL << BTN_LEFT_PIN) | (1ULL << BTN_ACCEPT_PIN),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
     };
@@ -523,13 +535,13 @@ void app_main(void)
         .scl_speed_hz = I2C_FREQ_HZ,
     };
     ESP_ERROR_CHECK(i2c_master_bus_add_device(bus_handle, &dev_config, &dev_handle));
-    // Official PixArt initialization (Level 3 sensitivity, Extended Mode)
+    // Max sensitivity PixArt initialization
     write_reg(0x30, 0x01);
     write_reg(0x30, 0x08);
     write_reg(0x06, 0x90); // Sensitivity block 1
     write_reg(0x08, 0xC0); // Sensitivity block 2
     write_reg(0x1A, 0x40); // Sensitivity block 3
-    write_reg(0x33, 0x03); // Extended Mode (4 bytes per dot = 16 bytes total)
+    write_reg(0x33, 0x03);
     write_reg(0x30, 0x08);
     vTaskDelay(pdMS_TO_TICKS(100));
     const Point2D canonical_quad[4] = {{0.0f, 0.0f, true}, {1.0f, 0.0f, true}, {1.0f, 1.0f, true}, {0.0f, 1.0f, true}};
@@ -546,24 +558,24 @@ void app_main(void)
     float smooth_x = 16384.0f, smooth_y = 16384.0f;
     float raw_aim_x = 0.5f, raw_aim_y = 0.5f;
     bool ir_tracking_valid = false;
-    // Declare debouncers right before while(1)
-    DebounceBtn_t db_fire   = { .pin = BTN_FIRE_PIN };
-    DebounceBtn_t db_reload = { .pin = BTN_RELOAD_PIN };
-    DebounceBtn_t db_up     = { .pin = BTN_UP_PIN };
-    DebounceBtn_t db_right  = { .pin = BTN_RIGHT_PIN };
-    DebounceBtn_t db_down   = { .pin = BTN_DOWN_PIN };
-    DebounceBtn_t db_back   = { .pin = BTN_BACK_PIN };
-    DebounceBtn_t db_accept = { .pin = BTN_ACCEPT_PIN };
-
-    while (1) {
+    DebounceBtn_t db_fire = {.pin = BTN_FIRE_PIN};
+    DebounceBtn_t db_reload = {.pin = BTN_RELOAD_PIN};
+    DebounceBtn_t db_up = {.pin = BTN_UP_PIN};
+    DebounceBtn_t db_right = {.pin = BTN_RIGHT_PIN};
+    DebounceBtn_t db_down = {.pin = BTN_DOWN_PIN};
+    DebounceBtn_t db_back = {.pin = BTN_BACK_PIN};
+    DebounceBtn_t db_accept = {.pin = BTN_ACCEPT_PIN};
+    DebounceBtn_t db_left = {.pin = BTN_LEFT_PIN};
+    while (1)
+    {
         int64_t now_ms = esp_timer_get_time() / 1000;
-
-        bool fire   = read_debounced(&db_fire,   now_ms);
+        bool fire = read_debounced(&db_fire, now_ms);
         bool reload = read_debounced(&db_reload, now_ms);
-        bool up     = read_debounced(&db_up,     now_ms);
-        bool right  = read_debounced(&db_right,  now_ms);
-        bool down   = read_debounced(&db_down,   now_ms);
-        bool back   = read_debounced(&db_back,   now_ms);
+        bool up = read_debounced(&db_up, now_ms);
+        bool right = read_debounced(&db_right, now_ms);
+        bool down = read_debounced(&db_down, now_ms);
+        bool left = read_debounced(&db_left, now_ms);
+        bool back = read_debounced(&db_back, now_ms);
         bool accept = read_debounced(&db_accept, now_ms);
         // 1. 3-Second Hold on (Reload + Accept + Fire) toggles Play <-> Calib Mode
         if (reload && accept && fire)
@@ -581,8 +593,14 @@ void app_main(void)
                     memset(shot_counts, 0, sizeof(shot_counts));
                     memset(shot_sum_x, 0, sizeof(shot_sum_x));
                     memset(shot_sum_y, 0, sizeof(shot_sum_y));
+                    // Release any active BLE mouse buttons/keys when disabling mouse in Calib Mode
+                    send_ble_mouse(0x00, (uint16_t)smooth_x, (uint16_t)smooth_y);
+                    uint8_t empty_keys[6] = {0};
+                    send_ble_keyboard(empty_keys);
+                    memset(prev_keys, 0, sizeof(prev_keys));
+                    gpio_set_direction(LED_MODE_PIN, GPIO_MODE_OUTPUT);
                     gpio_set_level(LED_MODE_PIN, 0); // Calib LED ON
-                    ESP_LOGI(TAG, "Entered CALIB MODE");
+                    ESP_LOGI(TAG, "Entered CALIB MODE (BLE Mouse Disabled)");
                 }
                 else
                 {
@@ -602,8 +620,9 @@ void app_main(void)
                         }
                     }
                     is_calib_mode = false;
+                    gpio_set_direction(LED_MODE_PIN, GPIO_MODE_OUTPUT);
                     gpio_set_level(LED_MODE_PIN, 1); // Play LED ON
-                    ESP_LOGI(TAG, "Returned to PLAY MODE");
+                    ESP_LOGI(TAG, "Returned to PLAY MODE (BLE Mouse Enabled)");
                 }
             }
         }
@@ -650,20 +669,30 @@ void app_main(void)
                 }
             }
         }
-        // 3. Calib Mode Shot Capture
-        if (is_calib_mode) {
+        // 3. Mode Execution
+        if (is_calib_mode)
+        {
+            // CALIB MODE: BLE Mouse & Keyboard are completely disabled
             bool fire_edge = (fire && !prev_fire);
-            if (fire_edge && !(reload && accept)) {
+            if (fire_edge && !(reload && accept))
+            {
                 int corner = -1;
-                if (up    && !right && !down && !back) corner = 0; // Up + Fire    -> Top-Left
-                if (right && !up    && !down && !back) corner = 1; // Right + Fire -> Top-Right
-                if (down  && !up    && !right && !back) corner = 2; // Down + Fire  -> Bottom-Right
-                if (back  && !up    && !right && !down) corner = 3; // Back + Fire  -> Bottom-Left
-
-                if (corner != -1) {
-                    if (!ir_tracking_valid) {
+                if (up && !right && !down && !left)
+                    corner = 0; // Up + Fire    -> Top-Left
+                if (right && !up && !down && !left)
+                    corner = 1; // Right + Fire -> Top-Right
+                if (down && !up && !right && !left)
+                    corner = 2; // Down + Fire  -> Bottom-Right
+                if (left && !up && !right && !down)
+                    corner = 3; // Left + Fire  -> Bottom-Left
+                if (corner != -1)
+                {
+                    if (!ir_tracking_valid)
+                    {
                         ESP_LOGW(TAG, "Shot ignored: fewer than 3 IR LEDs visible!");
-                    } else if (shot_counts[corner] < 3) {
+                    }
+                    else if (shot_counts[corner] < 3)
+                    {
                         shot_sum_x[corner] += raw_aim_x;
                         shot_sum_y[corner] += raw_aim_y;
                         shot_counts[corner]++;
@@ -676,7 +705,7 @@ void app_main(void)
         }
         else
         {
-            // PLAY MODE: Send Absolute Mouse + Keyboard Keys over BLE
+            // PLAY MODE: BLE Mouse & Keyboard Enabled
             if (ir_tracking_valid)
             {
                 float sx = raw_aim_x, sy = raw_aim_y;
@@ -698,13 +727,15 @@ void app_main(void)
             // Mouse: Fire = Left Click (0x01), Reload = Right Click (0x02)
             uint8_t mouse_btns = (fire ? 0x01 : 0x00) | (reload ? 0x02 : 0x00);
             send_ble_mouse(mouse_btns, (uint16_t)smooth_x, (uint16_t)smooth_y);
-            // Keyboard HID Codes: Up=0x52, Down=0x51, Right=0x4F, Enter=0x28, Esc=0x29
+            // Keyboard HID Codes: Up=0x52, Down=0x51, Left=0x50, Right=0x4F, Enter=0x28, Esc=0x29
             uint8_t keys[6] = {0};
             int k = 0;
             if (up && k < 6)
                 keys[k++] = 0x52;
             if (down && k < 6)
                 keys[k++] = 0x51;
+            if (left && k < 6)
+                keys[k++] = 0x50;
             if (right && k < 6)
                 keys[k++] = 0x4F;
             if (accept && k < 6)
