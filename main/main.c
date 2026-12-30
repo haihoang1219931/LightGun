@@ -123,6 +123,17 @@ static const uint8_t hid_info_val[] = {0x11, 0x01, 0x00, 0x03};
 static const uint8_t hid_ref_mouse[] = {0x00, 0x01};
 static uint8_t hid_protocol_mode = 1;
 
+typedef struct __attribute__((packed))
+{
+    uint8_t buttons;
+    uint16_t x;
+    uint16_t y;
+} ble_abs_mouse_report_t;
+
+static ble_abs_mouse_report_t latest_mouse_rep = {0};
+static int64_t ble_connect_ms = 0;
+
+
 static int hid_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
     uint16_t uuid16 = ble_uuid_u16(ctxt->chr->uuid);
@@ -132,6 +143,10 @@ static int hid_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle, struct 
         return os_mbuf_append(ctxt->om, hid_info_val, sizeof(hid_info_val)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
     case 0x2A4B:
         return os_mbuf_append(ctxt->om, hid_report_map, sizeof(hid_report_map)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    case 0x2A4D: // Input Report read callback (called by ble_gatts_chr_updated & Windows HID)
+        if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR)
+            return os_mbuf_append(ctxt->om, &latest_mouse_rep, sizeof(latest_mouse_rep)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+        return 0;
     case 0x2A4E:
         if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR)
             return os_mbuf_append(ctxt->om, &hid_protocol_mode, 1) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
@@ -194,21 +209,18 @@ static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
                                                                                                                            {0}}},
     {0}};
 
-typedef struct __attribute__((packed))
-{
-    uint8_t buttons;
-    uint16_t x;
-    uint16_t y;
-} ble_abs_mouse_report_t;
-
 static void send_ble_mouse(uint8_t buttons, uint16_t x, uint16_t y)
 {
-    if (hid_conn_handle == BLE_HS_CONN_HANDLE_NONE || !hid_mouse_notify)
-        return;
-    ble_abs_mouse_report_t rep = {.buttons = buttons, .x = x, .y = y};
-    struct os_mbuf *om = ble_hs_mbuf_from_flat(&rep, sizeof(rep));
-    if (om)
-        ble_gatts_notify_custom(hid_conn_handle, hid_mouse_handle, om);
+    if (hid_conn_handle == BLE_HS_CONN_HANDLE_NONE ||
+    ((esp_timer_get_time() / 1000) - ble_connect_ms) < 400)
+    return;
+
+    latest_mouse_rep.buttons = buttons;
+    latest_mouse_rep.x = x;
+    latest_mouse_rep.y = y;
+
+    // Triggers NimBLE to check bonded NVS CCCD state and notify Windows automatically
+    ble_gatts_chr_updated(hid_mouse_handle);
 }
 
 static void send_ble_keyboard(const uint8_t keys[6])
@@ -230,6 +242,7 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_CONNECT:
         if (event->connect.status == 0)
         {
+            ble_connect_ms = esp_timer_get_time() / 1000;
             hid_conn_handle = event->connect.conn_handle;
             ble_gap_security_initiate(hid_conn_handle);
 
@@ -261,6 +274,23 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
         if (event->subscribe.attr_handle == telem_val_handle)
             telem_notify_enabled = event->subscribe.cur_notify;
         return 0;
+    case BLE_GAP_EVENT_REPEAT_PAIRING:
+    {
+        // Delete old bond and allow Windows to re-pair cleanly if needed
+        struct ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
+            ble_store_util_delete_peer(&desc.peer_id_addr);
+        }
+        return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
+    case BLE_GAP_EVENT_ENC_CHANGE:
+        if (event->enc_change.status == 0)
+        {
+            hid_mouse_notify = true;
+            ESP_LOGI(TAG, "Link encrypted! Mouse active.");
+        }
+        return 0;
+
     default:
         return 0;
     }
@@ -287,8 +317,26 @@ static void ble_app_advertise(void)
 }
 static void ble_on_sync(void)
 {
-    ble_hs_util_ensure_addr(0);
-    ble_hs_id_infer_auto(0, &own_addr_type);
+    // 1. Load permanent factory Public MAC address from eFuse (0 = prefer public)
+    int rc = ble_hs_util_ensure_addr(0);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "ble_hs_util_ensure_addr failed: %d", rc);
+        return;
+    }
+
+    // 2. Infer own_addr_type (0 = no privacy -> selects BLE_OWN_ADDR_PUBLIC and registers identity)
+    rc = ble_hs_id_infer_auto(0, &own_addr_type);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "ble_hs_id_infer_auto failed: %d", rc);
+        return;
+    }
+
+    // Print the permanent MAC address so you can verify it stays identical across hard resets
+    uint8_t addr_val[6] = {0};
+    ble_hs_id_copy_addr(own_addr_type, addr_val, NULL);
+    ESP_LOGI(TAG, "Permanent BLE MAC: %02X:%02X:%02X:%02X:%02X:%02X (type=%d)",
+             addr_val[5], addr_val[4], addr_val[3], addr_val[2], addr_val[1], addr_val[0], own_addr_type);
+
     ble_app_advertise();
 }
 static void nimble_host_task(void *param)
