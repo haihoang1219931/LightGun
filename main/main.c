@@ -91,10 +91,13 @@ typedef struct __attribute__((packed))
 
 static ble_gun_telemetry_t latest_telem = {0};
 
+// Composite HID Descriptor: Report ID 1 = Absolute Mouse, Report ID 2 = Standard Keyboard
 static const uint8_t hid_report_map[] = {
+    // Report ID 1: Absolute Mouse (Buttons + X, Y 0..32767)
     0x05, 0x01,       // Usage Page (Generic Desktop)
     0x09, 0x02,       // Usage (Mouse)
     0xA1, 0x01,       // Collection (Application)
+    0x85, 0x01,       //   Report ID (1)
     0x09, 0x01,       //   Usage (Pointer)
     0xA1, 0x00,       //   Collection (Physical)
     0x05, 0x09,       //     Usage Page (Buttons)
@@ -116,11 +119,38 @@ static const uint8_t hid_report_map[] = {
     0x95, 0x02,       //     Report Count (2)
     0x81, 0x02,       //     Input (Data, Variable, Absolute)
     0xC0,             //   End Collection
-    0xC0              // End Collection
+    0xC0,             // End Collection
+
+    // Report ID 2: Standard 6-Key Keyboard (Up, Down, Left, Right, Enter, Esc)
+    0x05, 0x01, // Usage Page (Generic Desktop)
+    0x09, 0x06, // Usage (Keyboard)
+    0xA1, 0x01, // Collection (Application)
+    0x85, 0x02, //   Report ID (2)
+    0x05, 0x07, //   Usage Page (Key Codes)
+    0x19, 0xE0, //   Usage Minimum (224)
+    0x29, 0xE7, //   Usage Maximum (231)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x25, 0x01, //   Logical Maximum (1)
+    0x75, 0x01, //   Report Size (1)
+    0x95, 0x08, //   Report Count (8)
+    0x81, 0x02, //   Input (Data, Variable, Absolute) -> Modifier byte
+    0x95, 0x01, //   Report Count (1)
+    0x75, 0x08, //   Report Size (8)
+    0x81, 0x01, //   Input (Constant) -> Reserved byte
+    0x95, 0x06, //   Report Count (6)
+    0x75, 0x08, //   Report Size (8)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x25, 0x65, //   Logical Maximum (101)
+    0x05, 0x07, //   Usage Page (Key Codes)
+    0x19, 0x00, //   Usage Minimum (0)
+    0x29, 0x65, //   Usage Maximum (101)
+    0x81, 0x00, //   Input (Data, Array) -> 6 keycodes
+    0xC0        // End Collection
 };
 
 static const uint8_t hid_info_val[] = {0x11, 0x01, 0x00, 0x03};
-static const uint8_t hid_ref_mouse[] = {0x00, 0x01};
+static const uint8_t hid_ref_mouse[] = {0x01, 0x01}; // Report ID 1, Input Report
+static const uint8_t hid_ref_kbd[] = {0x02, 0x01};   // Report ID 2, Input Report
 static uint8_t hid_protocol_mode = 1;
 
 typedef struct __attribute__((packed))
@@ -131,8 +161,8 @@ typedef struct __attribute__((packed))
 } ble_abs_mouse_report_t;
 
 static ble_abs_mouse_report_t latest_mouse_rep = {0};
+static uint8_t latest_kbd_rep[8] = {0};
 static int64_t ble_connect_ms = 0;
-
 
 static int hid_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
@@ -143,9 +173,13 @@ static int hid_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle, struct 
         return os_mbuf_append(ctxt->om, hid_info_val, sizeof(hid_info_val)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
     case 0x2A4B:
         return os_mbuf_append(ctxt->om, hid_report_map, sizeof(hid_report_map)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
-    case 0x2A4D: // Input Report read callback (called by ble_gatts_chr_updated & Windows HID)
+    case 0x2A4D:
         if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR)
+        {
+            if (attr_handle == hid_kbd_handle)
+                return os_mbuf_append(ctxt->om, latest_kbd_rep, sizeof(latest_kbd_rep)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
             return os_mbuf_append(ctxt->om, &latest_mouse_rep, sizeof(latest_mouse_rep)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+        }
         return 0;
     case 0x2A4E:
         if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR)
@@ -159,6 +193,11 @@ static int hid_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle, struct 
 static int hid_dsc_mouse_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
     return os_mbuf_append(ctxt->om, hid_ref_mouse, sizeof(hid_ref_mouse)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
+static int hid_dsc_kbd_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    return os_mbuf_append(ctxt->om, hid_ref_kbd, sizeof(hid_ref_kbd)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
 static const uint8_t battery_level_val = 100;
@@ -199,7 +238,7 @@ static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
          {.uuid = BLE_UUID16_DECLARE(0x2A19), .access_cb = bas_dis_access_cb, .flags = BLE_GATT_CHR_F_READ},
          {0}}},
     {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = BLE_UUID16_DECLARE(0x180A), .characteristics = (struct ble_gatt_chr_def[]){{.uuid = BLE_UUID16_DECLARE(0x2A50), .access_cb = bas_dis_access_cb, .flags = BLE_GATT_CHR_F_READ}, {0}}},
-    {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = BLE_UUID16_DECLARE(0x1812), .characteristics = (struct ble_gatt_chr_def[]){{.uuid = BLE_UUID16_DECLARE(0x2A4A), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ}, {.uuid = BLE_UUID16_DECLARE(0x2A4B), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ}, {.uuid = BLE_UUID16_DECLARE(0x2A4E), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP}, {.uuid = BLE_UUID16_DECLARE(0x2A4C), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_WRITE_NO_RSP}, {.uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = hid_chr_access_cb, .val_handle = &hid_mouse_handle, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .descriptors = (struct ble_gatt_dsc_def[]){{.uuid = BLE_UUID16_DECLARE(0x2908), .att_flags = BLE_ATT_F_READ, .access_cb = hid_dsc_mouse_cb}, {0}}}, {0}}},
+    {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = BLE_UUID16_DECLARE(0x1812), .characteristics = (struct ble_gatt_chr_def[]){{.uuid = BLE_UUID16_DECLARE(0x2A4A), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ}, {.uuid = BLE_UUID16_DECLARE(0x2A4B), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ}, {.uuid = BLE_UUID16_DECLARE(0x2A4E), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP}, {.uuid = BLE_UUID16_DECLARE(0x2A4C), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_WRITE_NO_RSP}, {.uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = hid_chr_access_cb, .val_handle = &hid_mouse_handle, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .descriptors = (struct ble_gatt_dsc_def[]){{.uuid = BLE_UUID16_DECLARE(0x2908), .att_flags = BLE_ATT_F_READ, .access_cb = hid_dsc_mouse_cb}, {0}}}, {.uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = hid_chr_access_cb, .val_handle = &hid_kbd_handle, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .descriptors = (struct ble_gatt_dsc_def[]){{.uuid = BLE_UUID16_DECLARE(0x2908), .att_flags = BLE_ATT_F_READ, .access_cb = hid_dsc_kbd_cb}, {0}}}, {0}}},
     {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = BLE_UUID16_DECLARE(0xFFF0), .characteristics = (struct ble_gatt_chr_def[]){{
                                                                                                                                .uuid = BLE_UUID16_DECLARE(0xFFF1),
                                                                                                                                .access_cb = telem_access_cb,
@@ -208,33 +247,32 @@ static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
                                                                                                                            },
                                                                                                                            {0}}},
     {0}};
-
 static void send_ble_mouse(uint8_t buttons, uint16_t x, uint16_t y)
 {
-    if (hid_conn_handle == BLE_HS_CONN_HANDLE_NONE ||
-    ((esp_timer_get_time() / 1000) - ble_connect_ms) < 400)
-    return;
-
+    if (hid_conn_handle == BLE_HS_CONN_HANDLE_NONE || !hid_mouse_notify)
+        return;
+    if (((esp_timer_get_time() / 1000) - ble_connect_ms) < 400)
+        return;
     latest_mouse_rep.buttons = buttons;
     latest_mouse_rep.x = x;
     latest_mouse_rep.y = y;
-
-    // Triggers NimBLE to check bonded NVS CCCD state and notify Windows automatically
-    ble_gatts_chr_updated(hid_mouse_handle);
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(&latest_mouse_rep, sizeof(latest_mouse_rep));
+    if (om)
+        ble_gatts_notify_custom(hid_conn_handle, hid_mouse_handle, om);
 }
-
 static void send_ble_keyboard(const uint8_t keys[6])
 {
     if (hid_conn_handle == BLE_HS_CONN_HANDLE_NONE || !hid_kbd_notify)
         return;
-    uint8_t rep[8] = {0, 0, keys[0], keys[1], keys[2], keys[3], keys[4], keys[5]};
-    struct os_mbuf *om = ble_hs_mbuf_from_flat(rep, sizeof(rep));
+    if (((esp_timer_get_time() / 1000) - ble_connect_ms) < 400)
+        return;
+    memset(latest_kbd_rep, 0, sizeof(latest_kbd_rep));
+    memcpy(&latest_kbd_rep[2], keys, 6);
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(latest_kbd_rep, sizeof(latest_kbd_rep));
     if (om)
         ble_gatts_notify_custom(hid_conn_handle, hid_kbd_handle, om);
 }
-
 static void ble_app_advertise(void);
-
 static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
 {
     switch (event->type)
@@ -245,11 +283,9 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
             ble_connect_ms = esp_timer_get_time() / 1000;
             hid_conn_handle = event->connect.conn_handle;
             ble_gap_security_initiate(hid_conn_handle);
-
-            // Request lowest possible BLE HID latency (7.5ms - 11.25ms)
             struct ble_gap_upd_params conn_params = {
-                .itvl_min = 6,   // 6 * 1.25ms = 7.5ms
-                .itvl_max = 9,   // 9 * 1.25ms = 11.25ms
+                .itvl_min = 6, // 7.5ms
+                .itvl_max = 9, // 11.25ms
                 .latency = 0,
                 .supervision_timeout = 200,
             };
@@ -260,7 +296,6 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
             ble_app_advertise();
         }
         return 0;
-
     case BLE_GAP_EVENT_DISCONNECT:
         hid_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         hid_mouse_notify = false;
@@ -271,14 +306,16 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_SUBSCRIBE:
         if (event->subscribe.attr_handle == hid_mouse_handle)
             hid_mouse_notify = event->subscribe.cur_notify;
+        if (event->subscribe.attr_handle == hid_kbd_handle)
+            hid_kbd_notify = event->subscribe.cur_notify;
         if (event->subscribe.attr_handle == telem_val_handle)
             telem_notify_enabled = event->subscribe.cur_notify;
         return 0;
     case BLE_GAP_EVENT_REPEAT_PAIRING:
     {
-        // Delete old bond and allow Windows to re-pair cleanly if needed
         struct ble_gap_conn_desc desc;
-        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
+        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0)
+        {
             ble_store_util_delete_peer(&desc.peer_id_addr);
         }
         return BLE_GAP_REPEAT_PAIRING_RETRY;
@@ -287,10 +324,10 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
         if (event->enc_change.status == 0)
         {
             hid_mouse_notify = true;
-            ESP_LOGI(TAG, "Link encrypted! Mouse active.");
+            hid_kbd_notify = true;
+            ESP_LOGI(TAG, "Link encrypted! Mouse & Keyboard active.");
         }
         return 0;
-
     default:
         return 0;
     }
@@ -317,26 +354,12 @@ static void ble_app_advertise(void)
 }
 static void ble_on_sync(void)
 {
-    // 1. Load permanent factory Public MAC address from eFuse (0 = prefer public)
     int rc = ble_hs_util_ensure_addr(0);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "ble_hs_util_ensure_addr failed: %d", rc);
+    if (rc != 0)
         return;
-    }
-
-    // 2. Infer own_addr_type (0 = no privacy -> selects BLE_OWN_ADDR_PUBLIC and registers identity)
     rc = ble_hs_id_infer_auto(0, &own_addr_type);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "ble_hs_id_infer_auto failed: %d", rc);
+    if (rc != 0)
         return;
-    }
-
-    // Print the permanent MAC address so you can verify it stays identical across hard resets
-    uint8_t addr_val[6] = {0};
-    ble_hs_id_copy_addr(own_addr_type, addr_val, NULL);
-    ESP_LOGI(TAG, "Permanent BLE MAC: %02X:%02X:%02X:%02X:%02X:%02X (type=%d)",
-             addr_val[5], addr_val[4], addr_val[3], addr_val[2], addr_val[1], addr_val[0], own_addr_type);
-
     ble_app_advertise();
 }
 static void nimble_host_task(void *param)
@@ -842,18 +865,13 @@ void app_main(void)
                     sy = 1.0f;
                 float target_x = sx * 32767.0f;
                 float target_y = sy * 32767.0f;
-
-                // Snappy 75% weight on new sample (eliminates sluggish/cached feel)
                 smooth_x = smooth_x * 0.25f + target_x * 0.75f;
                 smooth_y = smooth_y * 0.25f + target_y * 0.75f;
             }
-
+            // Mouse: Bit 0 = Fire (Left Click), Bit 1 = Reload (Right Click)
             uint8_t mouse_btns = (fire ? 0x01 : 0x00) | (reload ? 0x02 : 0x00);
             uint16_t out_x = (uint16_t)smooth_x;
             uint16_t out_y = (uint16_t)smooth_y;
-
-            // Only transmit BLE notification when position moves >15 units or buttons change
-            // Prevents NimBLE TX mbuf queue backlog!
             static uint16_t last_sent_x = 0, last_sent_y = 0;
             static uint8_t last_sent_btns = 0;
             if (mouse_btns != last_sent_btns ||
@@ -865,7 +883,7 @@ void app_main(void)
                 last_sent_y = out_y;
                 last_sent_btns = mouse_btns;
             }
-
+            // Keyboard HID Usage Codes: Up=0x52, Down=0x51, Left=0x50, Right=0x4F, Enter=0x28, Esc=0x29
             uint8_t keys[6] = {0};
             int k = 0;
             if (up && k < 6)
@@ -886,7 +904,7 @@ void app_main(void)
                 memcpy(prev_keys, keys, sizeof(keys));
             }
         }
-        // 4. Update unified telemetry struct (shared by BOTH BLE and USB Serial)
+        // 4. Unified Telemetry (BLE + USB Serial)
         uint8_t btn_mask = (fire ? (1 << 0) : 0) | (reload ? (1 << 1) : 0) |
                            (up ? (1 << 2) : 0) | (right ? (1 << 3) : 0) |
                            (down ? (1 << 4) : 0) | (left ? (1 << 5) : 0) |
@@ -905,7 +923,6 @@ void app_main(void)
             latest_telem.ir_y[i] = raw[i].valid ? (uint16_t)raw[i].y : 1023;
         }
         send_ble_telemetry(&latest_telem);
-        // Print identical data over USB Serial (~60 FPS)
         if (++print_divider >= 2)
         {
             print_divider = 0;
@@ -919,6 +936,6 @@ void app_main(void)
                    latest_telem.ir_x[3], latest_telem.ir_y[3]);
         }
         prev_fire = fire;
-        vTaskDelay(pdMS_TO_TICKS(8)); // ~125 Hz loop
+        vTaskDelay(pdMS_TO_TICKS(8));
     }
 }
