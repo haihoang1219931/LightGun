@@ -34,9 +34,9 @@ static const char *TAG = "IR_GUN_C3";
 #define BTN_FIRE_PIN GPIO_NUM_0    // Fire (Left Mouse Click)
 #define BTN_RELOAD_PIN GPIO_NUM_1  // Reload (Right Mouse Click)
 #define BTN_UP_PIN GPIO_NUM_5      // D-Pad Up (Calib: Top-Left)
-#define BTN_RIGHT_PIN GPIO_NUM_6   // D-Pad Right (Calib: Top-Right)
+#define BTN_RIGHT_PIN GPIO_NUM_21  // D-Pad Right (Calib: Top-Right)
 #define BTN_DOWN_PIN GPIO_NUM_7    // D-Pad Down (Calib: Bottom-Right)
-#define BTN_LEFT_PIN GPIO_NUM_21   // D-Pad Left (Calib: Bottom-Left)
+#define BTN_LEFT_PIN GPIO_NUM_6   // D-Pad Left (Calib: Bottom-Left)
 #define BTN_BACK_PIN GPIO_NUM_10   // Back / Esc
 #define BTN_ACCEPT_PIN GPIO_NUM_20 // Accept / Enter
 
@@ -77,15 +77,16 @@ static bool hid_kbd_notify = false;
 static uint8_t own_addr_type;
 
 // Single-Report Absolute Pointer (No Report ID -> exact 5-byte payload!)
+// Replace lines 76-82 of hid_report_map in main/main.c:
 static const uint8_t hid_report_map[] = {
-    0x05, 0x0D,       // Usage Page (Digitizers)
-    0x09, 0x02,       // Usage (Pen)
+    0x05, 0x01,       // Usage Page (Generic Desktop)
+    0x09, 0x02,       // Usage (Mouse)
     0xA1, 0x01,       // Collection (Application)
-    0x09, 0x20,       //   Usage (Stylus)
+    0x09, 0x01,       //   Usage (Pointer)
     0xA1, 0x00,       //   Collection (Physical)
-    0x09, 0x42,       //     Usage (Tip Switch -> Left Click / Fire)
-    0x09, 0x44,       //     Usage (Barrel Switch -> Right Click / Reload)
-    0x09, 0x32,       //     Usage (In Range)
+    0x05, 0x09,       //     Usage Page (Buttons)
+    0x19, 0x01,       //     Usage Minimum (1)
+    0x29, 0x03,       //     Usage Maximum (3)
     0x15, 0x00,       //     Logical Minimum (0)
     0x25, 0x01,       //     Logical Maximum (1)
     0x75, 0x01,       //     Report Size (1)
