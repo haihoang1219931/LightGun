@@ -767,22 +767,23 @@ void app_main(void)
             // PLAY MODE: BLE Mouse & Keyboard Enabled
             if (ir_tracking_valid)
             {
-                float sx = raw_aim_x, sy = raw_aim_y;
+                float sx = 1.0f - raw_aim_x; // Flip horizontal direction to match monitor
+                float sy = 1.0f - raw_aim_y; // Flip vertical direction to match monitor
+
                 if (calib_data.magic == CALIB_MAGIC)
                 {
                     apply_homography(calib_data.h, raw_aim_x, raw_aim_y, &sx, &sy);
                 }
-                if (sx < 0.0f)
-                    sx = 0.0f;
-                if (sx > 1.0f)
-                    sx = 1.0f;
-                if (sy < 0.0f)
-                    sy = 0.0f;
-                if (sy > 1.0f)
-                    sy = 1.0f;
+
+                if (sx < 0.0f) sx = 0.0f;
+                if (sx > 1.0f) sx = 1.0f;
+                if (sy < 0.0f) sy = 0.0f;
+                if (sy > 1.0f) sy = 1.0f;
+
                 smooth_x = smooth_x * 0.65f + (sx * 32767.0f) * 0.35f;
                 smooth_y = smooth_y * 0.65f + (sy * 32767.0f) * 0.35f;
             }
+
             // Bit 0 = Fire (Left Click), Bit 1 = Reload (Right Click), Bit 2 = In Range (0x04)
             uint8_t mouse_btns = 0x04 | (fire ? 0x01 : 0x00) | (reload ? 0x02 : 0x00);
             send_ble_mouse(mouse_btns, (uint16_t)smooth_x, (uint16_t)smooth_y);
