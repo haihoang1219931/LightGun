@@ -12,7 +12,7 @@
 #include "esp_timer.h"
 #include "esp_log.h"
 
-// NimBLE Stack for Wireless BLE Composite HID (Mouse + Keyboard)
+// NimBLE Stack for Wireless BLE Composite HID + Telemetry
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
@@ -34,9 +34,9 @@ static const char *TAG = "IR_GUN_C3";
 #define BTN_FIRE_PIN GPIO_NUM_0    // Fire (Left Mouse Click)
 #define BTN_RELOAD_PIN GPIO_NUM_1  // Reload (Right Mouse Click)
 #define BTN_UP_PIN GPIO_NUM_5      // D-Pad Up (Calib: Top-Left)
-#define BTN_RIGHT_PIN GPIO_NUM_21  // D-Pad Right (Calib: Top-Right)
+#define BTN_RIGHT_PIN GPIO_NUM_6   // D-Pad Right (Calib: Top-Right)
 #define BTN_DOWN_PIN GPIO_NUM_7    // D-Pad Down (Calib: Bottom-Right)
-#define BTN_LEFT_PIN GPIO_NUM_6   // D-Pad Left (Calib: Bottom-Left)
+#define BTN_LEFT_PIN GPIO_NUM_21   // D-Pad Left (Calib: Bottom-Left)
 #define BTN_BACK_PIN GPIO_NUM_10   // Back / Esc
 #define BTN_ACCEPT_PIN GPIO_NUM_20 // Accept / Enter
 
@@ -68,7 +68,7 @@ static CalibMatrix_t calib_data = {
     .h = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
     .magic = 0};
 
-// --- Composite BLE HID Report Map: Report ID 1 = Abs Mouse, Report ID 2 = Keyboard ---
+// --- BLE HID & Telemetry Handles ---
 static uint16_t hid_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t hid_mouse_handle;
 static uint16_t hid_kbd_handle;
@@ -76,8 +76,21 @@ static bool hid_mouse_notify = false;
 static bool hid_kbd_notify = false;
 static uint8_t own_addr_type;
 
-// Single-Report Absolute Pointer (No Report ID -> exact 5-byte payload!)
-// Replace lines 76-82 of hid_report_map in main/main.c:
+static uint16_t telem_val_handle;
+static bool telem_notify_enabled = false;
+
+typedef struct __attribute__((packed))
+{
+    uint8_t mode;    // 0 = Play, 1 = Calib
+    uint8_t buttons; // Bitmask of all 8 buttons
+    uint8_t status;  // Bits 0..3 = calibrated corners, Bit 4 = tracking valid
+    uint8_t reserved;
+    uint16_t ir_x[4]; // 4 IR dot X coordinates (screen-aligned)
+    uint16_t ir_y[4]; // 4 IR dot Y coordinates (screen-aligned)
+} ble_gun_telemetry_t;
+
+static ble_gun_telemetry_t latest_telem = {0};
+
 static const uint8_t hid_report_map[] = {
     0x05, 0x01,       // Usage Page (Generic Desktop)
     0x09, 0x02,       // Usage (Mouse)
@@ -106,9 +119,8 @@ static const uint8_t hid_report_map[] = {
     0xC0              // End Collection
 };
 
-static const uint8_t hid_info_val[]  = {0x11, 0x01, 0x00, 0x03};
-static const uint8_t hid_ref_mouse[] = {0x00, 0x01}; // Report ID 0 (None), Input Report (1)
-static const uint8_t hid_ref_kbd[]   = { 0x02, 0x01 }; // Report ID 2, Input
+static const uint8_t hid_info_val[] = {0x11, 0x01, 0x00, 0x03};
+static const uint8_t hid_ref_mouse[] = {0x00, 0x01};
 static uint8_t hid_protocol_mode = 1;
 
 static int hid_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
@@ -147,25 +159,10 @@ static int bas_dis_access_cb(uint16_t conn_handle, uint16_t attr_handle, struct 
     return 0;
 }
 
-// --- Custom BLE Telemetry Service (0xFFF0 -> Notify 0xFFF1) ---
-static uint16_t telem_val_handle;
-static bool telem_notify_enabled = false;
-
-typedef struct __attribute__((packed))
-{
-    uint8_t mode;        // 0 = Play, 1 = Calib
-    uint8_t buttons;     // Bitmask of all 8 buttons
-    uint8_t status;      // Bits 0..3 = calibrated corners, Bit 4 = tracking valid
-    uint8_t reserved;
-    uint16_t ir_x[4];    // 4 IR dot X coordinates
-    uint16_t ir_y[4];    // 4 IR dot Y coordinates
-} ble_gun_telemetry_t;
-
-static ble_gun_telemetry_t latest_telem = {0};
-
 static int telem_access_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
-    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR)
+    {
         return os_mbuf_append(ctxt->om, &latest_telem, sizeof(latest_telem)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
     }
     return 0;
@@ -181,65 +178,21 @@ static void send_ble_telemetry(const ble_gun_telemetry_t *pkt)
 }
 
 static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
-    {
-        .type = BLE_GATT_SVC_TYPE_PRIMARY,
-        .uuid = BLE_UUID16_DECLARE(0x180F),
-        .characteristics = (struct ble_gatt_chr_def[]){
-            {.uuid = BLE_UUID16_DECLARE(0x2A19), .access_cb = bas_dis_access_cb, .flags = BLE_GATT_CHR_F_READ},
-            {0}
-        }
-    },
-    {
-        .type = BLE_GATT_SVC_TYPE_PRIMARY,
-        .uuid = BLE_UUID16_DECLARE(0x180A),
-        .characteristics = (struct ble_gatt_chr_def[]){
-            {.uuid = BLE_UUID16_DECLARE(0x2A50), .access_cb = bas_dis_access_cb, .flags = BLE_GATT_CHR_F_READ},
-            {0}
-        }
-    },
-    {
-        .type = BLE_GATT_SVC_TYPE_PRIMARY,
-        .uuid = BLE_UUID16_DECLARE(0x1812),
-        .characteristics = (struct ble_gatt_chr_def[]){
-            {.uuid = BLE_UUID16_DECLARE(0x2A4A), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ},
-            {.uuid = BLE_UUID16_DECLARE(0x2A4B), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ},
-            {.uuid = BLE_UUID16_DECLARE(0x2A4E), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP},
-            {.uuid = BLE_UUID16_DECLARE(0x2A4C), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_WRITE_NO_RSP},
-            {
-                .uuid = BLE_UUID16_DECLARE(0x2A4D),
-                .access_cb = hid_chr_access_cb,
-                .val_handle = &hid_mouse_handle,
-                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
-                .descriptors = (struct ble_gatt_dsc_def[]){
-                    {.uuid = BLE_UUID16_DECLARE(0x2908), .att_flags = BLE_ATT_F_READ, .access_cb = hid_dsc_mouse_cb},
-                    {0}
-                }
-            },
-            {0}
-        }
-    },
-    // 4. Custom Telemetry Service for Python Visualizer (0xFFF0 -> 0xFFF1)
-    {
-        .type = BLE_GATT_SVC_TYPE_PRIMARY,
-        .uuid = BLE_UUID16_DECLARE(0xFFF0),
-        .characteristics = (struct ble_gatt_chr_def[]){
-            {
-                .uuid = BLE_UUID16_DECLARE(0xFFF1),
-                .access_cb = telem_access_cb,
-                .val_handle = &telem_val_handle,
-                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
-            },
-            {0}
-        }
-    },
-    {0}
-};
-
-
-static int hid_dsc_kbd_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
-{
-    return os_mbuf_append(ctxt->om, hid_ref_kbd, sizeof(hid_ref_kbd)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
-}
+    {.type = BLE_GATT_SVC_TYPE_PRIMARY,
+     .uuid = BLE_UUID16_DECLARE(0x180F),
+     .characteristics = (struct ble_gatt_chr_def[]){
+         {.uuid = BLE_UUID16_DECLARE(0x2A19), .access_cb = bas_dis_access_cb, .flags = BLE_GATT_CHR_F_READ},
+         {0}}},
+    {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = BLE_UUID16_DECLARE(0x180A), .characteristics = (struct ble_gatt_chr_def[]){{.uuid = BLE_UUID16_DECLARE(0x2A50), .access_cb = bas_dis_access_cb, .flags = BLE_GATT_CHR_F_READ}, {0}}},
+    {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = BLE_UUID16_DECLARE(0x1812), .characteristics = (struct ble_gatt_chr_def[]){{.uuid = BLE_UUID16_DECLARE(0x2A4A), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ}, {.uuid = BLE_UUID16_DECLARE(0x2A4B), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ}, {.uuid = BLE_UUID16_DECLARE(0x2A4E), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP}, {.uuid = BLE_UUID16_DECLARE(0x2A4C), .access_cb = hid_chr_access_cb, .flags = BLE_GATT_CHR_F_WRITE_NO_RSP}, {.uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = hid_chr_access_cb, .val_handle = &hid_mouse_handle, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .descriptors = (struct ble_gatt_dsc_def[]){{.uuid = BLE_UUID16_DECLARE(0x2908), .att_flags = BLE_ATT_F_READ, .access_cb = hid_dsc_mouse_cb}, {0}}}, {0}}},
+    {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = BLE_UUID16_DECLARE(0xFFF0), .characteristics = (struct ble_gatt_chr_def[]){{
+                                                                                                                               .uuid = BLE_UUID16_DECLARE(0xFFF1),
+                                                                                                                               .access_cb = telem_access_cb,
+                                                                                                                               .val_handle = &telem_val_handle,
+                                                                                                                               .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
+                                                                                                                           },
+                                                                                                                           {0}}},
+    {0}};
 
 typedef struct __attribute__((packed))
 {
@@ -279,7 +232,6 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
         {
             hid_conn_handle = event->connect.conn_handle;
             ble_gap_security_initiate(hid_conn_handle);
-            ESP_LOGI(TAG, "Bluetooth connected!");
         }
         else
         {
@@ -293,64 +245,47 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
         telem_notify_enabled = false;
         ble_app_advertise();
         return 0;
-
     case BLE_GAP_EVENT_SUBSCRIBE:
         if (event->subscribe.attr_handle == hid_mouse_handle)
             hid_mouse_notify = event->subscribe.cur_notify;
         if (event->subscribe.attr_handle == telem_val_handle)
             telem_notify_enabled = event->subscribe.cur_notify;
         return 0;
-    
     default:
         return 0;
     }
 }
-
 static void ble_app_advertise(void)
 {
-    // Put Flags + Appearance + HID UUID + Short Name ("C3-Gun") ALL in Primary 31-byte Packet!
-    // Total size: 3 + 4 + 4 + (2 + 6) = 19 bytes (well under 31-byte limit)
     struct ble_hs_adv_fields fields = {0};
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    fields.appearance = 0x03C2; // HID Mouse
+    fields.appearance = 0x03C2;
     fields.appearance_is_present = 1;
     fields.uuids16 = (ble_uuid16_t[]){BLE_UUID16_INIT(0x1812)};
     fields.num_uuids16 = 1;
     fields.uuids16_is_complete = 1;
-
     const char *name = "C3-Gun";
     fields.name = (uint8_t *)name;
     fields.name_len = strlen(name);
     fields.name_is_complete = 1;
-
-    int rc = ble_gap_adv_set_fields(&fields);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "ble_gap_adv_set_fields failed: %d", rc);
+    if (ble_gap_adv_set_fields(&fields) != 0)
         return;
-    }
-
     struct ble_gap_adv_params adv_params = {0};
     adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
     adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    rc = ble_gap_adv_start(own_addr_type, NULL, BLE_HS_FOREVER, &adv_params, ble_gap_event_cb, NULL);
-    if (rc == 0) {
-        ESP_LOGI(TAG, "BLE Advertising started! Look for 'C3-Gun' on PC.");
-    }
+    ble_gap_adv_start(own_addr_type, NULL, BLE_HS_FOREVER, &adv_params, ble_gap_event_cb, NULL);
 }
-
 static void ble_on_sync(void)
 {
     ble_hs_util_ensure_addr(0);
     ble_hs_id_infer_auto(0, &own_addr_type);
     ble_app_advertise();
 }
-
 static void nimble_host_task(void *param)
 {
     nimble_port_run();
     nimble_port_freertos_deinit();
 }
-
 // --- NVS Flash Storage ---
 static void save_calib_nvs(void)
 {
@@ -361,10 +296,8 @@ static void save_calib_nvs(void)
         nvs_set_blob(handle, "homography", &calib_data, sizeof(CalibMatrix_t));
         nvs_commit(handle);
         nvs_close(handle);
-        ESP_LOGI(TAG, "Calibration saved permanently to NVS Flash!");
     }
 }
-
 static bool load_calib_nvs(void)
 {
     nvs_handle_t handle;
@@ -375,7 +308,6 @@ static bool load_calib_nvs(void)
     nvs_close(handle);
     return (err == ESP_OK && calib_data.magic == CALIB_MAGIC);
 }
-
 // --- Homography & 4-Point Recovery Math ---
 static bool solve_homography(const Point2D src[4], const Point2D dst[4], float h[8])
 {
@@ -438,10 +370,8 @@ static void apply_homography(const float h[8], float x, float y, float *out_x, f
     *out_x = (h[0] * x + h[1] * y + h[2]) / w;
     *out_y = (h[3] * x + h[4] * y + h[5]) / w;
 }
-// Persistent corner history so tilting the gun never swaps corner indices (0=TL, 1=TR, 2=BR, 3=BL)
 static Point2D prev_corners[4] = {0};
 static bool has_corner_lock = false;
-
 static bool sort_and_recover_corners(Point2D raw[4], Point2D ordered[4])
 {
     Point2D valid_pts[4];
@@ -453,20 +383,21 @@ static bool sort_and_recover_corners(Point2D raw[4], Point2D ordered[4])
     }
     if (n < 3)
     {
-        has_corner_lock = false; // Lost tracking; re-acquire cleanly when 4 dots return
+        has_corner_lock = false;
         return false;
     }
-
-    // 1. Initial lock: require all 4 dots once to establish TL, TR, BR, BL order
     if (!has_corner_lock)
     {
-        if (n < 4) return false;
-
+        if (n < 4)
+            return false;
         float cx = 0, cy = 0;
-        for (int i = 0; i < 4; i++) { cx += valid_pts[i].x; cy += valid_pts[i].y; }
-        cx /= 4.0f; cy /= 4.0f;
-
-        // Sort clockwise around centroid: angles in [-PI, PI] -> TL (-3PI/4), TR (-PI/4), BR (+PI/4), BL (+3PI/4)
+        for (int i = 0; i < 4; i++)
+        {
+            cx += valid_pts[i].x;
+            cy += valid_pts[i].y;
+        }
+        cx /= 4.0f;
+        cy /= 4.0f;
         for (int i = 0; i < 3; i++)
         {
             for (int j = i + 1; j < 4; j++)
@@ -489,23 +420,22 @@ static bool sort_and_recover_corners(Point2D raw[4], Point2D ordered[4])
         has_corner_lock = true;
         return true;
     }
-
-    // 2. Locked tracking: greedily match each detected dot to its nearest previous corner
-    for (int i = 0; i < 4; i++) ordered[i].valid = false;
+    for (int i = 0; i < 4; i++)
+        ordered[i].valid = false;
     bool dot_used[4] = {false, false, false, false};
-
     for (int match = 0; match < n; match++)
     {
         float best_dist2 = 1e9f;
         int best_dot = -1;
         int best_slot = -1;
-
         for (int d = 0; d < n; d++)
         {
-            if (dot_used[d]) continue;
+            if (dot_used[d])
+                continue;
             for (int c = 0; c < 4; c++)
             {
-                if (ordered[c].valid) continue;
+                if (ordered[c].valid)
+                    continue;
                 float dx = valid_pts[d].x - prev_corners[c].x;
                 float dy = valid_pts[d].y - prev_corners[c].y;
                 float dist2 = dx * dx + dy * dy;
@@ -517,8 +447,6 @@ static bool sort_and_recover_corners(Point2D raw[4], Point2D ordered[4])
                 }
             }
         }
-
-        // Reject wild jump (> 150px in 8ms) to prevent false lock
         if (best_dot != -1 && best_slot != -1 && best_dist2 < (150.0f * 150.0f))
         {
             ordered[best_slot] = valid_pts[best_dot];
@@ -526,35 +454,47 @@ static bool sort_and_recover_corners(Point2D raw[4], Point2D ordered[4])
             dot_used[best_dot] = true;
         }
     }
-
-    // 3. Reconstruct 1 missing corner if only 3 matched
     int missing = -1, count = 0;
     for (int i = 0; i < 4; i++)
     {
-        if (ordered[i].valid) count++;
-        else missing = i;
+        if (ordered[i].valid)
+            count++;
+        else
+            missing = i;
     }
-
     if (count < 3)
     {
         has_corner_lock = false;
         return false;
     }
-
     if (count == 3)
     {
-        if (missing == 0) { ordered[0].x = ordered[1].x + ordered[3].x - ordered[2].x; ordered[0].y = ordered[1].y + ordered[3].y - ordered[2].y; }
-        if (missing == 1) { ordered[1].x = ordered[0].x + ordered[2].x - ordered[3].x; ordered[1].y = ordered[0].y + ordered[2].y - ordered[3].y; }
-        if (missing == 2) { ordered[2].x = ordered[1].x + ordered[3].x - ordered[0].x; ordered[2].y = ordered[1].y + ordered[3].y - ordered[0].y; }
-        if (missing == 3) { ordered[3].x = ordered[0].x + ordered[2].x - ordered[1].x; ordered[3].y = ordered[0].y + ordered[2].y - ordered[1].y; }
+        if (missing == 0)
+        {
+            ordered[0].x = ordered[1].x + ordered[3].x - ordered[2].x;
+            ordered[0].y = ordered[1].y + ordered[3].y - ordered[2].y;
+        }
+        if (missing == 1)
+        {
+            ordered[1].x = ordered[0].x + ordered[2].x - ordered[3].x;
+            ordered[1].y = ordered[0].y + ordered[2].y - ordered[3].y;
+        }
+        if (missing == 2)
+        {
+            ordered[2].x = ordered[1].x + ordered[3].x - ordered[0].x;
+            ordered[2].y = ordered[1].y + ordered[3].y - ordered[0].y;
+        }
+        if (missing == 3)
+        {
+            ordered[3].x = ordered[0].x + ordered[2].x - ordered[1].x;
+            ordered[3].y = ordered[0].y + ordered[2].y - ordered[1].y;
+        }
         ordered[missing].valid = true;
     }
-
-    // Save current corners for next frame
-    for (int i = 0; i < 4; i++) prev_corners[i] = ordered[i];
+    for (int i = 0; i < 4; i++)
+        prev_corners[i] = ordered[i];
     return true;
 }
-
 // --- Non-blocking 20 ms Software Debouncer ---
 typedef struct
 {
@@ -577,7 +517,6 @@ static bool read_debounced(DebounceBtn_t *btn, int64_t now_ms)
     }
     return btn->stable_state;
 }
-// --- Blink ONLY the Calib LED (Hi-Z input keeps Play LED completely off) ---
 static void blink_calib_led(int count)
 {
     for (int i = 0; i < count; i++)
@@ -595,8 +534,8 @@ static void blink_calib_led(int count)
 // --- Hardware Init ---
 static void init_gpio_ui(void)
 {
-    gpio_reset_pin(BTN_ACCEPT_PIN); // GPIO 20 (UART0 RX)
-    gpio_reset_pin(BTN_LEFT_PIN);   // GPIO 21 (UART0 TX)
+    gpio_reset_pin(BTN_ACCEPT_PIN); // GPIO 20
+    gpio_reset_pin(BTN_LEFT_PIN);   // GPIO 21
     gpio_reset_pin(LED_MODE_PIN);   // GPIO 8
     gpio_set_pull_mode(LED_MODE_PIN, GPIO_FLOATING);
     gpio_config_t btn_conf = {
@@ -640,7 +579,6 @@ void app_main(void)
     load_calib_nvs();
     init_gpio_ui();
     gpio_set_level(LED_MODE_PIN, 1); // Start in Play Mode (Play LED ON)
-    // Initialize NimBLE Wireless Composite HID
     ESP_ERROR_CHECK(nimble_port_init());
     ble_hs_cfg.sync_cb = ble_on_sync;
     ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_NO_IO;
@@ -654,10 +592,9 @@ void app_main(void)
     ble_svc_dis_init();
     ble_gatts_count_cfg(gatt_svr_svcs);
     ble_gatts_add_svcs(gatt_svr_svcs);
-    ble_svc_gap_device_name_set("ESP32-C3 LightGun");
+    ble_svc_gap_device_name_set("C3-Gun");
     ble_store_config_init();
     nimble_port_freertos_init(nimble_host_task);
-    // Initialize PixArt IR Camera on GPIO 2, 3, 4 (RST tied to 3V3)
     start_camera_clock();
     vTaskDelay(pdMS_TO_TICKS(20));
     i2c_master_bus_config_t bus_config = {
@@ -675,12 +612,11 @@ void app_main(void)
         .scl_speed_hz = I2C_FREQ_HZ,
     };
     ESP_ERROR_CHECK(i2c_master_bus_add_device(bus_handle, &dev_config, &dev_handle));
-    // Max sensitivity PixArt initialization
     write_reg(0x30, 0x01);
     write_reg(0x30, 0x08);
-    write_reg(0x06, 0x90); // Sensitivity block 1
-    write_reg(0x08, 0xC0); // Sensitivity block 2
-    write_reg(0x1A, 0x40); // Sensitivity block 3
+    write_reg(0x06, 0x90);
+    write_reg(0x08, 0xC0);
+    write_reg(0x1A, 0x40);
     write_reg(0x33, 0x03);
     write_reg(0x30, 0x08);
     vTaskDelay(pdMS_TO_TICKS(100));
@@ -688,9 +624,12 @@ void app_main(void)
         {0.0f, 0.0f, 0.0f, true},
         {1.777f, 0.0f, 0.0f, true},
         {1.777f, 1.0f, 0.0f, true},
-        {0.0f, 1.0f, 0.0f, true}
-    };
-    const Point2D screen_corners[4] = {{0.0f, 0.0f, 0.0f, true}, {1.0f, 0.0f, 0.0f, true}, {1.0f, 1.0f, 0.0f, true}, {0.0f, 1.0f, 0.0f, true}};
+        {0.0f, 1.0f, 0.0f, true}};
+    const Point2D screen_corners[4] = {
+        {0.0f, 0.0f, 0.0f, true},
+        {1.0f, 0.0f, 0.0f, true},
+        {1.0f, 1.0f, 0.0f, true},
+        {0.0f, 1.0f, 0.0f, true}};
     uint8_t reg_addr = 0x36;
     uint8_t data[13] = {0};
     bool is_calib_mode = false;
@@ -703,6 +642,7 @@ void app_main(void)
     float smooth_x = 16384.0f, smooth_y = 16384.0f;
     float raw_aim_x = 0.5f, raw_aim_y = 0.5f;
     bool ir_tracking_valid = false;
+    int print_divider = 0;
     DebounceBtn_t db_fire = {.pin = BTN_FIRE_PIN};
     DebounceBtn_t db_reload = {.pin = BTN_RELOAD_PIN};
     DebounceBtn_t db_up = {.pin = BTN_UP_PIN};
@@ -738,14 +678,12 @@ void app_main(void)
                     memset(shot_counts, 0, sizeof(shot_counts));
                     memset(shot_sum_x, 0, sizeof(shot_sum_x));
                     memset(shot_sum_y, 0, sizeof(shot_sum_y));
-                    // Release any active BLE mouse buttons/keys when disabling mouse in Calib Mode
                     send_ble_mouse(0x00, (uint16_t)smooth_x, (uint16_t)smooth_y);
                     uint8_t empty_keys[6] = {0};
                     send_ble_keyboard(empty_keys);
                     memset(prev_keys, 0, sizeof(prev_keys));
                     gpio_set_direction(LED_MODE_PIN, GPIO_MODE_OUTPUT);
-                    gpio_set_level(LED_MODE_PIN, 0); // Calib LED ON
-                    ESP_LOGI(TAG, "Entered CALIB MODE (BLE Mouse Disabled)");
+                    gpio_set_level(LED_MODE_PIN, 0);
                 }
                 else
                 {
@@ -766,8 +704,7 @@ void app_main(void)
                     }
                     is_calib_mode = false;
                     gpio_set_direction(LED_MODE_PIN, GPIO_MODE_OUTPUT);
-                    gpio_set_level(LED_MODE_PIN, 1); // Play LED ON
-                    ESP_LOGI(TAG, "Returned to PLAY MODE (BLE Mouse Enabled)");
+                    gpio_set_level(LED_MODE_PIN, 1);
                 }
             }
         }
@@ -776,34 +713,23 @@ void app_main(void)
             combo_hold_start_ms = 0;
             combo_triggered = false;
         }
-        // 2. Read PixArt IR Camera Frame
-        Point2D raw[4], ordered[4];
+        // 2. Read PixArt IR Camera Frame (screen-aligned X & Y: 0,0 = Top-Left)
+        Point2D raw[4] = {0}, ordered[4] = {0};
         ir_tracking_valid = false;
         if (i2c_master_transmit(dev_handle, &reg_addr, 1, 50) == ESP_OK &&
             i2c_master_receive(dev_handle, data, sizeof(data), 50) == ESP_OK)
-        {            
+        {
             for (int i = 0; i < 4; i++)
             {
-                int offset = (i * 3) + 1; // 3 bytes per dot, skipping data[0]
+                int offset = (i * 3) + 1;
                 int rx = data[offset] | ((data[offset + 2] & 0x30) << 4);
                 int ry = data[offset + 1] | ((data[offset + 2] & 0xC0) << 2);
-
-                // Check validity BEFORE inverting!
                 bool is_valid = (rx < 1023 && ry < 768);
                 raw[i].valid = is_valid;
-                raw[i].x = is_valid ? (1023.0f - (float)rx) : 1023.0f;
-                raw[i].y = is_valid ? ((float)ry) : 767.0f;
+                raw[i].x = is_valid ? ((float)rx) : 1023.0f;
+                raw[i].y = is_valid ? (767.0f - (float)ry) : 767.0f;
                 raw[i].s = is_valid ? 4.0f : 15.0f;
             }
-
-            if (is_calib_mode) {
-                printf("IR,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
-                       (int)raw[0].x, (int)raw[0].y, (int)raw[0].s,
-                       (int)raw[1].x, (int)raw[1].y, (int)raw[1].s,
-                       (int)raw[2].x, (int)raw[2].y, (int)raw[2].s,
-                       (int)raw[3].x, (int)raw[3].y, (int)raw[3].s);
-            }
-
             if (sort_and_recover_corners(raw, ordered))
             {
                 float h_frame[8];
@@ -814,11 +740,9 @@ void app_main(void)
                 }
             }
         }
-
         // 3. Mode Execution
         if (is_calib_mode)
         {
-            // CALIB MODE: BLE Mouse & Keyboard are completely disabled
             bool fire_edge = (fire && !prev_fire);
             if (fire_edge && !(reload && accept))
             {
@@ -831,51 +755,38 @@ void app_main(void)
                     corner = 2; // Down + Fire  -> Bottom-Right
                 if (left && !up && !right && !down)
                     corner = 3; // Left + Fire  -> Bottom-Left
-                if (corner != -1)
+                if (corner != -1 && ir_tracking_valid && shot_counts[corner] < 1)
                 {
-                    if (!ir_tracking_valid)
-                    {
-                        ESP_LOGW(TAG, "Shot ignored: fewer than 3 IR LEDs visible!");
-                    }
-                    else if (shot_counts[corner] < 1)
-                    {
-                        shot_sum_x[corner] += raw_aim_x;
-                        shot_sum_y[corner] += raw_aim_y;
-                        shot_counts[corner]++;
-                        ESP_LOGI(TAG, "Corner %d shot %d/1 recorded: (%.4f, %.4f)",
-                                 corner, shot_counts[corner], raw_aim_x, raw_aim_y);
-                        blink_calib_led((shot_counts[corner] == 1) ? 3 : 1);
-                    }
+                    shot_sum_x[corner] += raw_aim_x;
+                    shot_sum_y[corner] += raw_aim_y;
+                    shot_counts[corner]++;
+                    blink_calib_led(3);
                 }
             }
         }
         else
         {
-            // PLAY MODE: BLE Mouse & Keyboard Enabled
             if (ir_tracking_valid)
             {
-                float sx = 1.0f - raw_aim_x; // Flip horizontal direction to match monitor
-                float sy = 1.0f - raw_aim_y; // Flip vertical direction to match monitor
-
+                float sx = raw_aim_x;
+                float sy = raw_aim_y;
                 if (calib_data.magic == CALIB_MAGIC)
                 {
                     apply_homography(calib_data.h, raw_aim_x, raw_aim_y, &sx, &sy);
                 }
-
-                if (sx < 0.0f) sx = 0.0f;
-                if (sx > 1.0f) sx = 1.0f;
-                if (sy < 0.0f) sy = 0.0f;
-                if (sy > 1.0f) sy = 1.0f;
-
+                if (sx < 0.0f)
+                    sx = 0.0f;
+                if (sx > 1.0f)
+                    sx = 1.0f;
+                if (sy < 0.0f)
+                    sy = 0.0f;
+                if (sy > 1.0f)
+                    sy = 1.0f;
                 smooth_x = smooth_x * 0.65f + (sx * 32767.0f) * 0.35f;
                 smooth_y = smooth_y * 0.65f + (sy * 32767.0f) * 0.35f;
             }
-
-            // Bit 0 = Fire (Left Click), Bit 1 = Reload (Right Click), Bit 2 = In Range (0x04)
             uint8_t mouse_btns = 0x04 | (fire ? 0x01 : 0x00) | (reload ? 0x02 : 0x00);
             send_ble_mouse(mouse_btns, (uint16_t)smooth_x, (uint16_t)smooth_y);
-
-            // Keyboard HID Codes: Up=0x52, Down=0x51, Left=0x50, Right=0x4F, Enter=0x28, Esc=0x29
             uint8_t keys[6] = {0};
             int k = 0;
             if (up && k < 6)
@@ -896,41 +807,39 @@ void app_main(void)
                 memcpy(prev_keys, keys, sizeof(keys));
             }
         }
-                // Send live telemetry over BLE (0xFFF1)
-        ble_gun_telemetry_t telem = {
-            .mode = is_calib_mode ? 1 : 0,
-            .buttons = (fire   ? (1 << 0) : 0) | (reload ? (1 << 1) : 0) |
-                       (up     ? (1 << 2) : 0) | (right  ? (1 << 3) : 0) |
-                       (down   ? (1 << 4) : 0) | (left   ? (1 << 5) : 0) |
-                       (accept ? (1 << 6) : 0) | (back   ? (1 << 7) : 0),
-            .status = ((shot_counts[0] > 0) ? (1 << 0) : 0) |
-                      ((shot_counts[1] > 0) ? (1 << 1) : 0) |
-                      ((shot_counts[2] > 0) ? (1 << 2) : 0) |
-                      ((shot_counts[3] > 0) ? (1 << 3) : 0) |
-                      (ir_tracking_valid ? (1 << 4) : 0),
-            .reserved = 0
-        };
-        for (int i = 0; i < 4; i++) {
-            telem.ir_x[i] = raw[i].valid ? (uint16_t)raw[i].x : 1023;
-            telem.ir_y[i] = raw[i].valid ? (uint16_t)raw[i].y : 1023;
-        }
-        send_ble_telemetry(&telem);
-        latest_telem.mode = is_calib_mode ? 1 : 0;
-        latest_telem.buttons = (fire ? (1 << 0) : 0) | (reload ? (1 << 1) : 0) |
-                               (up   ? (1 << 2) : 0) | (right  ? (1 << 3) : 0) |
-                               (down ? (1 << 4) : 0) | (left   ? (1 << 5) : 0) |
-                               (accept ? (1 << 6) : 0) | (back ? (1 << 7) : 0);
-        latest_telem.status = ((shot_counts[0] > 0) ? (1 << 0) : 0) |
+        // 4. Update unified telemetry struct (shared by BOTH BLE and USB Serial)
+        uint8_t btn_mask = (fire ? (1 << 0) : 0) | (reload ? (1 << 1) : 0) |
+                           (up ? (1 << 2) : 0) | (right ? (1 << 3) : 0) |
+                           (down ? (1 << 4) : 0) | (left ? (1 << 5) : 0) |
+                           (accept ? (1 << 6) : 0) | (back ? (1 << 7) : 0);
+        uint8_t status_mask = ((shot_counts[0] > 0) ? (1 << 0) : 0) |
                               ((shot_counts[1] > 0) ? (1 << 1) : 0) |
                               ((shot_counts[2] > 0) ? (1 << 2) : 0) |
                               ((shot_counts[3] > 0) ? (1 << 3) : 0) |
                               (ir_tracking_valid ? (1 << 4) : 0);
-        for (int i = 0; i < 4; i++) {
+        latest_telem.mode = is_calib_mode ? 1 : 0;
+        latest_telem.buttons = btn_mask;
+        latest_telem.status = status_mask;
+        for (int i = 0; i < 4; i++)
+        {
             latest_telem.ir_x[i] = raw[i].valid ? (uint16_t)raw[i].x : 1023;
             latest_telem.ir_y[i] = raw[i].valid ? (uint16_t)raw[i].y : 1023;
         }
-
+        send_ble_telemetry(&latest_telem);
+        // Print identical data over USB Serial (~60 FPS)
+        if (++print_divider >= 2)
+        {
+            print_divider = 0;
+            printf("STAT,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
+                   latest_telem.mode,
+                   latest_telem.buttons,
+                   latest_telem.status,
+                   latest_telem.ir_x[0], latest_telem.ir_y[0],
+                   latest_telem.ir_x[1], latest_telem.ir_y[1],
+                   latest_telem.ir_x[2], latest_telem.ir_y[2],
+                   latest_telem.ir_x[3], latest_telem.ir_y[3]);
+        }
         prev_fire = fire;
-        vTaskDelay(pdMS_TO_TICKS(8)); // ~125 Hz polling rate
+        vTaskDelay(pdMS_TO_TICKS(8)); // ~125 Hz loop
     }
 }
